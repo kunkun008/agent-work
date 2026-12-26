@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 690" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Noto Sans SC',sans-serif">
+  <title id="t">ContextSeed 怎么工作</title>
+  <desc id="d">你和任何一个 AI 照常聊天。AI 边聊边把进展和决定记进任务卡。隔一阵整理一次，这时导出对话原文作依据，长期有用的内容进入知识库，最要紧的浓缩成一页全局速览。下一个 AI 开口前先读这一页，再看手头每件事做到哪了。</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#4A5A66"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#2F7D5B"/></marker>
+  </defs>
+  <rect x="1" y="1" width="718" height="688" rx="22" fill="#FBFAF7" stroke="#E3DED3" stroke-width="2"/>
+
+  <rect x="36" y="32" width="556" height="96" rx="16" fill="#22303C"/>
+  <text x="314" y="75" text-anchor="middle" font-size="30" font-weight="700" fill="#FFFFFF">你照常和 AI 聊天</text>
+  <text x="314" y="108" text-anchor="middle" font-size="22" fill="#C6D1D9">今天这个，明天换另一个</text>
+
+  <g stroke="#4A5A66" stroke-width="3" fill="none" marker-end="url(#a)">
+    <path d="M168 130V188"/><path d="M460 130V188"/>
+  </g>
+  <g font-size="22" fill="#4A5A66"><text x="186" y="168">边聊边记</text><text x="478" y="168">整理时导出</text></g>
+
+  <rect x="36" y="192" width="266" height="138" rx="16" fill="#E4F1EA" stroke="#2F7D5B" stroke-width="2"/>
+  <text x="58" y="234" font-size="28" font-weight="700" fill="#1E5A40">任务卡</text>
+  <text x="280" y="233" text-anchor="end" font-size="21" fill="#2F7D5B">快思考</text>
+  <text x="58" y="274" font-size="23" fill="#26332C">做到哪、定了什么</text>
+  <text x="58" y="307" font-size="23" fill="#26332C">试过什么、下一步</text>
+
+  <rect x="326" y="192" width="266" height="138" rx="16" fill="#EBF0F4" stroke="#5B7083" stroke-width="2"/>
+  <text x="348" y="234" font-size="28" font-weight="700" fill="#33485A">对话原文</text>
+  <text x="570" y="233" text-anchor="end" font-size="21" fill="#5B7083">依据</text>
+  <text x="348" y="274" font-size="23" fill="#2B343B">当时到底怎么说的</text>
+  <text x="348" y="307" font-size="23" fill="#2B343B">有疑问就翻回来看</text>
+
+  <g stroke="#4A5A66" stroke-width="3" fill="none" marker-end="url(#a)">
+    <path d="M168 332V390"/><path d="M460 332V390"/>
+  </g>
+  <text x="314" y="371" text-anchor="middle" font-size="22" fill="#4A5A66">隔一阵，整理一次</text>
+
+  <rect x="36" y="394" width="556" height="104" rx="16" fill="#FBEFD9" stroke="#C98A2B" stroke-width="2"/>
+  <text x="58" y="437" font-size="28" font-weight="700" fill="#7A4F0E">知识库</text>
+  <text x="570" y="436" text-anchor="end" font-size="21" fill="#A66F1C">慢思考</text>
+  <text x="58" y="476" font-size="23" fill="#3A3123">偏好、红线、经历，还有想法后来怎么变的</text>
+
+  <path d="M314 500V550" stroke="#4A5A66" stroke-width="3" fill="none" marker-end="url(#a)"/>
+  <text x="334" y="534" font-size="22" fill="#4A5A66">最要紧的，浓缩成一页</text>
+
+  <rect x="36" y="554" width="556" height="104" rx="16" fill="#FFFFFF" stroke="#2F7D5B" stroke-width="3"/>
+  <text x="314" y="598" text-anchor="middle" font-size="28" font-weight="700" fill="#1E5A40">《全局速览》</text>
+  <text x="314" y="635" text-anchor="middle" font-size="22" fill="#3D6B56">再加上手头每件事做到哪了</text>
+
+  <path d="M594 606H648Q664 606 664 590V96Q664 80 648 80H600" stroke="#2F7D5B" stroke-width="5" fill="none" marker-end="url(#b)"/>
+  <g font-size="23" font-weight="700" fill="#1E5A40" text-anchor="middle">
+    <text x="692" y="212">下</text><text x="692" y="241">一</text><text x="692" y="270">个</text><text x="692" y="299" font-size="21">AI</text><text x="692" y="328">开</text><text x="692" y="357">口</text><text x="692" y="386">前</text><text x="692" y="415">先</text><text x="692" y="444">读</text>
+  </g>
+</svg>

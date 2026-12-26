@@ -62,10 +62,17 @@ class Interview(unittest.TestCase):
     def test_setup(self):
         for mode in ['solo','shared','roles']:
             self.setup('--mode',mode)
-            self.call('new','--domain','art','--slug',mode,'--title',mode,'--next','看稿')
+            self.call('new','--domain','art','--slug',mode,'--title',mode,'--next','看稿','--as','甲')
             self.assertIn(mode,self.call('find',mode))
             self.assertEqual(json.loads((self.d/'.tm-local.json').read_text())['mode'],mode)
         self.call('check','--strict')
+
+    def test_first_card_during_setup(self):
+        for extra in ([],['--first-light']):
+            with self.subTest(extra):
+                key='show-20260915-first'+('-light' if extra else '')
+                self.setup('--knowledge','off','--raw','off','--first-id',key,'--first-title','首映安排','--first-next','订场地',*extra)
+                self.assertIn('订场地',self.brief(key=key))
 
     def test_park(self):
         self.new('--idea','等离线字幕')

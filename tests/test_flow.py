@@ -115,7 +115,9 @@ class Flow(unittest.TestCase):
 
     def test_pending_decision(self):
         self.cmd("write",ID,"decisions","--as",OWNER,"--kind","原话","--source","test","撤回异地演练")
-        self.assertNotIn("再执行异地恢复",self.cmd("find","异地恢复"))
+        # Naming one part does not stop the whole matter: the plan stays, with a reminder right under it.
+        self.assertRegex(self.cmd("brief",ID),r"下一步：.*\n提醒：决定 \[2\] 提到停止或改变一部分，还没核对进摘要")
+        self.cmd("write",ID,"decisions","--as",OWNER,"--kind","原话","--source","test","--expect-version",self.ver(),"这件事先不做了")
         self.assertNotIn("再执行异地恢复",self.cmd("brief",ID))
         self.write(self.ver(),"核对中",True)
         self.cmd("write",ID,"summary","--as",OWNER,"--expect-version",self.ver(),"--next","等反馈","暂停")
@@ -214,8 +216,9 @@ class Flow(unittest.TestCase):
         self.write(v,"甲端改动")
         self.d=self.root/"second"
         self.write(v,"乙端改动")
-        self.cmd("sync",fail=True)
-        self.assertIn("乙端改动",self.cmd("brief",ID))
+        self.cmd("sync",fail=None)
+        merged=self.cmd("brief",ID,"--full")
+        for words in ("甲端改动","乙端改动"):self.assertIn(words,merged)
         self.d=self.root/"local"
         self.assertIn("甲端改动",self.cmd("brief",ID))
 

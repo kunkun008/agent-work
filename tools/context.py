@@ -5,7 +5,7 @@ import contextlib
 import datetime
 import hashlib
 import io
-from itertools import chain, islice
+from itertools import chain
 import json
 import re
 import sys
@@ -20,7 +20,11 @@ import kb_lint
 import kb_locale
 import kb_safety
 import kb_sync
+import raw_feed
 import tm
+
+
+QUEUE_CHARS = 20_000  # Clients cut longer command output, and a cut item would never be reviewed.
 
 
 def pack(value):
@@ -45,6 +49,9 @@ def historic_date(value):
     except ValueError:
         raise argparse.ArgumentTypeError("日期格式为有效的 YYYY-MM-DD")
     return value
+
+
+PENDING = ("task", "excerpt", "quotes", "draft")
 
 
 def pending_sources(*, active_only=False, since=None):
@@ -115,7 +122,7 @@ def feed_sources(feed):
 
 
 def show(row, status=""):
-    kind={"task":"卡片候选","excerpt":"摘录候选","draft":"未确认","observation":"AI 阶段观察",
+    kind={"task":"卡片候选","excerpt":"摘录候选","quotes":"本人原话","draft":"未确认","observation":"AI 阶段观察",
           "confirmed":"本人确认","retired":"停止沿用"}[row["kind"]]
     if status and row.get("mode") == "append":
         status += " · append"
@@ -125,6 +132,8 @@ def show(row, status=""):
         if row.get("review") or row.get("unread"):
             print("需先读原卡核对决定或未读留言。")
         print(row["status"],row["summary"],row["decisions"],row["next"],row.get("latest",""),row.get("history",""),sep="\n")
+    elif row["kind"]=="quotes":
+        print(raw_feed.quote(row))
     else:
         if row["kind"] == "excerpt":
             details = [f"{key}={row[key]}" for key in ("speaker", "source_app", "thread", "ts")
@@ -144,6 +153,44 @@ def show(row, status=""):
     if row.get("confirmation"):
         print("确认依据 · "+row["confirmation"])
     print()
+
+
+def waiting(rows, scope=None):
+    return [row for row in rows if row["kind"] in PENDING and "resolved" not in row and (not scope or row["scope"] == scope)]
+
+
+def next_batch(pending, limit=None):
+    """The candidates that fit on one screen, with their text."""
+    used, batch = 0, []
+    for row in pending[:limit]:
+        with contextlib.redirect_stdout(io.StringIO()) as buffer:
+            show(row)
+        text = buffer.getvalue()
+        if batch and used + len(text) > QUEUE_CHARS:
+            break
+        batch.append((row, text))
+        used += len(text)
+    return batch
+
+
+def show_queue(pending, limit):
+    """Returns the line that says how many are left. Silence would read like a command that failed."""
+    if not pending:
+        return "没有待核对的内容。"
+    batch = next_batch(pending, limit)
+    print("".join(text for _, text in batch), end="")
+    left = len(pending) - len(batch)
+    return (f"还有 {left} 条待核对。先把这批写进卡或知识页，用 resolve 销掉，再运行 queue 取下一批。"
+            if batch and left else None)
+
+
+def refuse_unseen(rows, items):
+    """The person's words are closed batch by batch. Closing them all at the end is how lines get lost."""
+    quotes = [row for row in items if row["kind"] == "quotes"]
+    scopes = {None, *(row["scope"] for row in quotes)} if quotes else ()
+    current = {row["n"] for scope in scopes for row, _ in next_batch(waiting(rows, scope))}
+    if early := [f"#{row['n']}" for row in quotes if row["n"] not in current]:
+        tm.die(f"{'、'.join(early[:5])}{' 等' if len(early) > 5 else ''} 还没轮到。先把 queue 现在显示的这批写完、销掉，再取下一批。", 2)
 
 
 def decision_status(row, cutoff):
@@ -239,8 +286,7 @@ def process(a, path):
         tm.atomic_write(path,pack(state))
     def add(event):
         row=dict(event,n=len(rows)+1,actor=tm.default_actor(a.who),created=now)
-        tm.refuse_secrets(pack(row),"知识记录")
-        tm.refuse_mojibake(pack(row),"知识记录")
+        tm.refuse_secrets(pack(row),f"{row['source']} " if row["kind"]=="task" else "知识记录")
         rows.append(row)
     if a.cmd=="collect":
         latest = {row["source"]: row["fingerprint"] for row in rows
@@ -268,6 +314,10 @@ def process(a, path):
                 if a.once:
                     event["consent"] = a.once
             add(dict(event, fingerprint=fingerprint))
+        if not a.baseline and not a.feed:
+            # The exporter has screened these. Ids are random, and one that looks like a key must not stop the run.
+            for event in raw_feed.candidates(tm.settings(), rows):
+                rows.append(dict(event, n=len(rows)+1, actor=tm.default_actor(a.who), created=now))
         if baseline != state.get("task_baseline", {}):
             state["task_baseline"] = baseline
             save()
@@ -299,6 +349,7 @@ def process(a, path):
                     date=a.date or now, kind=a.kind, confirmation=a.confirmation)
         if a.reason is not None:
             item["reason"] = tm.one_line(a.reason, "本人说明")
+        tm.refuse_mojibake(pack(item), "知识记录")  # Typed here just now. Cards and excerpts come as they are.
         replaces_current = False
         if a.kind in ("confirmed","retired"):
             decisions = [row for row in rows if row["kind"] in ("confirmed", "retired")
@@ -326,21 +377,20 @@ def process(a, path):
         if a.kind in ("confirmed", "retired") and a.date and a.date < now[:10]:
             print(f"已补录 {a.date} 的决定。若先前查过历史，请按原主题、范围和 --as-of 截止日重新查询，再单独核对当前值。")
     elif a.cmd=="resolve":
-        if not 1<=a.number<=len(rows):
+        if not all(1<=number<=len(rows) for number in a.number):
             tm.die("找不到候选。",2)
-        item=rows[a.number-1]
-        if item["kind"] not in ("task","excerpt","draft") or "resolved" in item:
+        items=[rows[number-1] for number in dict.fromkeys(a.number)]
+        if any(item["kind"] not in PENDING or "resolved" in item for item in items):
             tm.die("仅允许处理未结候选。",2)
+        refuse_unseen(rows, items)
         resolution=dict(at=now,actor=tm.default_actor(a.who),reason=tm.one_line(a.reason,"处理依据"))
         tm.refuse_secrets(pack(resolution),"处理依据")
-        item["resolved"]=resolution
+        for item in items:
+            item["resolved"]=resolution
         save()
         print("已核对，原候选保留。")
     elif a.cmd=="queue":
-        pending = (row for row in rows if row["kind"] in ("task", "excerpt", "draft")
-                   and "resolved" not in row and (not a.scope or row["scope"] == a.scope))
-        for row in islice(pending, a.limit):
-            show(row)
+        return show_queue(waiting(rows, a.scope), a.limit)
     else:
         allowed={"public",*a.scope}
         # Backfilled evidence belongs on its original day.
@@ -393,6 +443,7 @@ def sync_command(a, root, language):
     status = 0
     if a.check:
         report = kb_sync.sync(root, lang=language, check_only=True)
+        show_report(report)
     else:
         with tm.repo_lock(), kb_sync.writer_lock(root, tm.repo_lock):
             locale = kb_locale.layout_locale(root, language)
@@ -408,11 +459,18 @@ def sync_command(a, root, language):
                         status = kb_lint.audit(root, write=True)
                     else:
                         print("提示：当前知识库采用其他布局，已跳过 --lint。")
+            show_report(report)
+            tm.rebuild_catalog()
+            if changed := tm.changed_knowledge()[0]:
+                tm.git_commit_paths("knowledge: update", changed, auto_push=True)
+    return bool(report["conflicts"] or status)
+
+
+def show_report(report):
     for relative, state in report["pages"].items():
         print(f"{state} · {relative}")
     for archive, pages in report["linked_pages"].items():
         print(f"提示：已更新 {archive}，请核对关联短页是否需要同步：{'、'.join(pages)}")
-    return bool(report["conflicts"] or status)
 
 
 def append_sync_note(path, note):
@@ -429,7 +487,7 @@ def append_sync_note(path, note):
 def main():
     cli=argparse.ArgumentParser(description=__doc__)
     sub=cli.add_subparsers(dest="cmd",required=True)
-    c=sub.add_parser("collect",help="扫描全部卡片变化，可另给授权摘录")
+    c=sub.add_parser("collect",help="先导出已选定的对话原文，再把新的本人原话和卡片变化排进待核对，可另给授权摘录")
     c.add_argument("--baseline", action="store_true", help="记录当前任务卡水位线，无需入队")
     c.add_argument("--active-only", action="store_true", help="不采集归档卡")
     c.add_argument("--since", type=historic_date, help="仅采集此日期起更新的任务卡")
@@ -465,7 +523,7 @@ def main():
     c=sub.add_parser("lint", help="检查短页与档案，默认只读")
     kb_lint.add_options(c)
     c=sub.add_parser("resolve")
-    c.add_argument("number",type=int)
+    c.add_argument("number",type=int,nargs="+",help="候选编号，可一次写多个")
     c.add_argument("--reason",required=True)
     c.add_argument("--as",dest="who")
     for cmd in ("read","review"):
@@ -554,17 +612,28 @@ def main():
         a.cmd == "alias" and bool(a.aliases) and not a.list)
     if writing:
         lock_file = kb_sync.safe_path(root, ".agent-work/writer.lock")
+        chats = a.cmd == "collect" and not a.baseline and not a.feed
+        # Before the lock: reading every chat takes a while, and others keep writing cards meanwhile.
+        exported = not chats or raw_feed.export(cfg)
         with tm.repo_lock():
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tm.repo_lock(lock_file):
                 process(a, path)
+            if chats:
+                raw_feed.publish(cfg)
+                if copies := tm.set_aside_copies():
+                    print(f"同步时没用上的旧稿还有 {len(copies)} 份，合并后删掉：{'、'.join(copies[:5])}" + (" 等" if len(copies) > 5 else ""))
+        if not exported:
+            tm.die("对话原文没有导出，或只导出了一部分，原因在上面。其余已照常整理。", 1)
     elif getattr(a, "fenced", False):
         with contextlib.redirect_stdout(io.StringIO()) as buffer:
-            process(a, path)
+            closing = process(a, path)
         if body := buffer.getvalue():
             print(kb_safety.fence_untrusted(body.rstrip("\n")))
-    else:
-        process(a, path)
+        if closing:
+            print(closing)
+    elif closing := process(a, path):
+        print(closing)
 
 
 if __name__=="__main__":
@@ -572,6 +641,7 @@ if __name__=="__main__":
         try:
             main()
         finally:
+            tm.push_committed()
             sys.stdout.flush()
     except BrokenPipeError:
         tm.close_broken_stdout()

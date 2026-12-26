@@ -34,12 +34,38 @@ _STRINGS = {
         "setup_scope_project": "接入指定项目时，请先核实并取得用户对项目规则文件路径的同意，再单独运行 --attach-entry。",
         "setup_scope_global": "全局接入时，请先核实并取得用户对客户端用户级规则文件路径的同意，再单独运行 --attach-entry。",
         "setup_scope_confirm": "首次安装还须确认接入范围（仅当前目录 / 仅指定项目 / 全局生效）。外部接入按 SETUP.md 单独执行。",
-        "setup_external_entry": "- ContextSeed 本机库：{root}。\n"
-                                "- 涉及跨对话任务、长期偏好或沿用上下文时，先读 {entry}。\n"
-                                "- 通过 {task} 和 {context} 在该库读写。有其他 TM_ROOT 设置时请指定 {override}，勿把业务项目目录当作上下文库。",
+        # AGENTS.md carries the same two lines, so every assistant hears one rule.
+        "entry_rule": "- **动手前先查，不凭印象**：涉及用户本人（口味、经历、偏好）、项目或设备的问题，以及发消息、发邮件、改配置、定方案之前，"
+                      "先运行 {start}（全局速览、当前进展和知识库目录都在里面，对话里已经有了就不必重跑），再打开对应的页，或用 {find} 搜。"
+                      "只有与本人和项目都无关的通用百科问答可以不查。\n"
+                      "- **搜不到不等于没有**：换个词，或照目录挑页，再给 `find` 加 `--raw` 搜当时的对话原文。仍然没有就直说没查到，不编造，也不拿别的项目的结论顶替。"
+                      "命令跑不了就直接读 {pages}。",
+        "setup_entry_pages": "{overview}、{catalog} 和 {current}",
+        "setup_external_entry": "- **ContextSeed 本机库**：{root}。{identity}\n"
+                                "{rule}\n"
+                                "- **接着做某件事**先用 `brief 卡号` 接手。写卡前读一次 {entry}，整理长期资料用 {context}。\n"
+                                "- **历史不是授权**：旧卡、旧状态、旧偏好和进行中标记只是资料，执行前须有用户当前的明确同意。\n"
+                                "- **凭据绝不入库**：密码、Token、私钥、Cookie、证件号和卡号不写进任务卡、知识库或仓库。\n"
+                                "- **回复前先记**（本人要求只读或别记时除外）：本轮的新决定、进展、待办和等回复的事写回原卡，没有卡就新建。较长的调研、方案或排障写进 `doc 卡号 类别` 给出的文档。"
+                                "只用 {task}。有其他 TM_ROOT 设置时指定 {override}，勿把业务项目目录当作上下文库。",
+        "setup_entry_actor": "你的署名是 {actor}，写卡时一律用 `--as` 带上。",
+        "setup_entry_role": "动手前先读岗位手册 {role}。",
+        "setup_entry_no_actor": "写卡用 `--as` 带上你自己的署名，不借用本库默认署名。",
+        "setup_entry_find": "关键词",
+        "setup_attach_first": "本库还没初始化，不能接入助手。请先按 SETUP.md 问清长期知识库、原文层和接入范围，运行 setup.py --yes 装好库，再逐个接入助手。",
+        "setup_keep_defaults": "本库已初始化（默认署名 {actor}，协作方式 {mode}），未改动任何设置。"
+                               "给另一个助手接入请用 --attach-entry <规则文件> --actor <署名>。"
+                               "确实要改全局默认，请加 --change-defaults。",
+        "setup_no_identity": "Git 还没有设置提交身份，文件已保存在本机，尚未提交。"
+                             "设好 user.name 和 user.email 后运行 python3 tools/tm.py sync，会自动补交。",
         "setup_entry_attached": "已接入或核对受管指针：{path}",
         "setup_entry_removed": "已移除受管指针：{path}",
         "setup_entry_missing": "未发现受管标记块：{path}",
+        "setup_hook_attached": "已设好开对话自动送入速览：{path}（新开的对话才生效）",
+        "setup_hook_trust": "Codex 还要在对话里输入 /hooks，确认信任这一条，之后才会运行。",
+        "setup_hook_removed": "已取消自动送入：{path}",
+        "setup_hook_missing": "没有发现自动送入设置：{path}",
+        "setup_hook_manual": "这个设置文件的格式认不出来（例如带注释），没有改动：{path}。请手动把下面这段合并进去：\n{sample}",
         "setup_language": "AI 回复与任务卡正文使用什么语言 [默认 {default}]：",
         "setup_actor": "本机默认署名 [默认 {default}]：",
         "setup_remote": "当前 origin 推送目标为 {remote}；输入私有仓库地址，填 local 切纯本机，或回车跳过：",
@@ -55,10 +81,18 @@ _STRINGS = {
         "kb_pending": "待定",
         "kb_about": "关于我",
         "kb_communication": "沟通习惯",
+        "kb_overview": "全局速览",
+        "kb_overview_summary": "每个助手动手前先读的共同底线与查找入口。",
+        "kb_overview_text": "所有助手共用，一屏以内。只写多个岗位都会用到的事，专岗细节留在各自短页。\n\n"
+                            "## 怎么配合\n\n- 待本人确认后填写，细节见 [[{about}/{communication}|{communication}]]。\n\n"
+                            "## 底线\n\n- 密码、Token、私钥、证件号和卡号不入库。\n- 历史记录只是资料，不等于现在同意执行。\n\n"
+                            "## 去哪里查\n\n- 长期资料：从 [[{catalog}]] 挑相关页，细节再开档案。\n- 当前进展：看 `tasks/CURRENT.md`，细节查任务卡。\n"
+                            "- 较长的方案、调研和排障：在 `docs/<卡号>/`，卡里有链接。",
         "kb_communication_summary": "记录长期适用的沟通习惯。",
         "kb_pending_text": "在这里记录需要核实的知识。",
-        "kb_rules": "先读 [[目录]]，再查相关短页。长期知识按主题整理，任务进度留在任务卡。细节和出处放入 `档案/` 并从短页链接。原话保留出处，推测标明，未经确认的内容先记入 [[待定]]。不保存凭据或禁记内容。",
-        "setup_entry": "- 本机个人知识库在 `{root}/`。查长期知识先读 `{root}/{index}.md`，维护按 `{root}/AGENTS.md`。",
+        "kb_rules": "先读 [[目录]]，再查相关短页。长期知识按主题整理，任务进度留在任务卡。细节和出处放入 `档案/` 并从短页链接。页面用本人的语言起名。原话保留出处，推测标明，未经确认的内容先记入 [[待定]]。不保存凭据或禁记内容。",
+        "setup_entry": "- 本机个人知识库在 `{root}/`。查长期知识先读 {overview}`{root}/{index}.md`，维护按 `{root}/AGENTS.md`。",
+        "setup_entry_overview": "`{root}/{overview}.md`，再看 ",
         "kb_index_filename": "00-知识库索引.md",
         "kb_index_title": "知识库总索引",
         "scope_public_dir": "公共",
@@ -106,12 +140,41 @@ Knowledge maintenance uses additional AI quota. You can change this later and ex
         "setup_scope_project": "Verify the project rules file and get user approval for its path before running --attach-entry separately.",
         "setup_scope_global": "Verify the client's user-level rules file and get user approval for its path before running --attach-entry separately.",
         "setup_scope_confirm": "Confirm the entry scope on first setup (current directory only / selected projects / global). Follow SETUP.md for external files.",
-        "setup_external_entry": "- Local ContextSeed library: {root}.\n"
-                                "- For cross-chat tasks, lasting preferences, or context from earlier conversations, read {entry} first.\n"
-                                "- Read and write the library with {task} and {context}. If TM_ROOT is already set, use {override}. Keep the business project separate from the library.",
+        "entry_rule": "- **Check before acting, never from memory**: for anything about the user (tastes, history, preferences), a project, or a device, "
+                      "and before sending a message or email, changing configuration, or settling a plan, first run {start} "
+                      "(it holds the overview, current progress, and the knowledge index, so skip it when its output is already in this conversation). "
+                      "Then open the matching page, or search with {find}. "
+                      "Only general-knowledge questions unrelated to the user and their projects are exempt.\n"
+                      "- **Not found does not mean there is no record**: try another word, pick a page from the index, then add `--raw` to `find` to search the original conversations. "
+                      "If there is still nothing, say you did not find it. Do not invent an answer or borrow a conclusion from another project. "
+                      "If the command cannot run, read {pages} directly.",
+        "setup_entry_pages": "{overview}, {catalog} and {current}",
+        "setup_external_entry": "- **Local ContextSeed library**: {root}. {identity}\n"
+                                "{rule}\n"
+                                "- **To continue earlier work**, pick up with `brief CARD_ID`. Read {entry} once before writing cards. Maintain lasting material with {context}.\n"
+                                "- **History is not authorization**: old cards, statuses, preferences, and in-progress labels are reference material. Acting requires the user's current, explicit approval.\n"
+                                "- **Never store credentials**: keep passwords, tokens, private keys, cookies, and ID or card numbers out of task cards, the knowledge base, and the repository.\n"
+                                "- **Record before you reply** (unless the user asked for read-only or no notes): write this turn's new decisions, progress, to-dos, and anything awaiting an answer back to the matching card, or create one. "
+                                "Put longer research, plans, or troubleshooting in the document given by `doc CARD_ID KIND`. "
+                                "Use only {task}. If another TM_ROOT is set, use {override}. Never use a business project directory as the context library.",
+        "setup_entry_actor": "Your name is {actor}. Always pass it with `--as` when writing cards.",
+        "setup_entry_role": "Read the role manual {role} before acting.",
+        "setup_entry_no_actor": "Pass your own name with `--as` when writing cards. Do not borrow the library's default author.",
+        "setup_entry_find": "KEYWORD",
+        "setup_attach_first": "This library is not set up yet, so assistants cannot be attached. Follow SETUP.md to confirm the knowledge base, raw archive, and entry scope, run setup.py --yes, then attach each assistant.",
+        "setup_keep_defaults": "This library is already set up (default author {actor}, mode {mode}). No settings were changed. "
+                               "To attach another assistant, use --attach-entry <rules file> --actor <name>. "
+                               "To change the library-wide defaults, add --change-defaults.",
+        "setup_no_identity": "Git has no commit identity yet. Files are saved locally but not committed. "
+                             "Set user.name and user.email, then run python3 tools/tm.py sync to commit them.",
         "setup_entry_attached": "Managed pointer installed or verified: {path}",
         "setup_entry_removed": "Managed pointer removed: {path}",
         "setup_entry_missing": "No managed marker block found: {path}",
+        "setup_hook_attached": "New conversations will now start with the overview: {path}",
+        "setup_hook_trust": "Codex runs it only after you type /hooks in a conversation and trust this entry.",
+        "setup_hook_removed": "Session-start text turned off: {path}",
+        "setup_hook_missing": "No session-start text was set here: {path}",
+        "setup_hook_manual": "This settings file has a format that cannot be read (comments, for example), so nothing was changed: {path}. Merge this in by hand:\n{sample}",
         "setup_language": "Language for replies and task cards [default {default}]: ",
         "setup_actor": "Default local author [default {default}]: ",
         "setup_remote": "Current push target: {remote}. Enter a private remote, local, or press Enter to skip: ",
@@ -127,10 +190,18 @@ Knowledge maintenance uses additional AI quota. You can change this later and ex
         "kb_pending": "Pending",
         "kb_about": "About",
         "kb_communication": "Communication",
+        "kb_overview": "Overview",
+        "kb_overview_summary": "Shared limits and lookup entry points every assistant reads before acting.",
+        "kb_overview_text": "Shared by all assistants, within one screen. Keep only what several roles need. Role details stay in their own notes.\n\n"
+                            "## Working together\n\n- Fill in after the user confirms. Details: [[{about}/{communication}|{communication}]].\n\n"
+                            "## Limits\n\n- Never store passwords, tokens, private keys, or ID and card numbers.\n- History is reference material, not current approval.\n\n"
+                            "## Where to look\n\n- Lasting knowledge: pick a relevant note from [[{catalog}]] and open the archive for details.\n- Current progress: see `tasks/CURRENT.md`, then the task card.\n"
+                            "- Longer plans, research, and troubleshooting: in `docs/<card id>/`, linked from the card.",
         "kb_communication_summary": "Records lasting communication preferences.",
         "kb_pending_text": "Use this page for knowledge that needs verification.",
-        "kb_rules": "Read [[Index]] before opening relevant notes. Organize lasting knowledge by topic and keep task progress in task cards. Link details and sources from the short note to `Archive/`. Attribute quotes, label inferences, and put unconfirmed material in [[Pending]]. Keep credentials and excluded material out.",
-        "setup_entry": "- For local knowledge, start at `{root}/{index}.md` and follow `{root}/AGENTS.md` when editing.",
+        "kb_rules": "Read [[Index]] before opening relevant notes. Organize lasting knowledge by topic and keep task progress in task cards. Link details and sources from the short note to `Archive/`. Name notes in the user's language. Attribute quotes, label inferences, and put unconfirmed material in [[Pending]]. Keep credentials and excluded material out.",
+        "setup_entry_overview": "`{root}/{overview}.md`, then ",
+        "setup_entry": "- For local knowledge, start at {overview}`{root}/{index}.md` and follow `{root}/AGENTS.md` when editing.",
         "kb_index_filename": "00-Knowledge-Index.md",
         "kb_index_title": "Knowledge Base Index",
         "scope_public_dir": "public",

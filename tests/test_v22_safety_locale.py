@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import kb_locale  # noqa: E402
 import kb_safety  # noqa: E402
 from kb_locale import resolve_locale, t  # noqa: E402
-from kb_safety import PrivateTagError, fence_untrusted, sanitize_untrusted, strip_private  # noqa: E402
+from kb_safety import PrivateTagError, fence_untrusted, public_part, sanitize_untrusted, strip_private  # noqa: E402
 
 
 class StripPrivate(unittest.TestCase):
@@ -98,9 +98,27 @@ class StripPrivate(unittest.TestCase):
         self.assertEqual(strip_private(""), ("", False))
         self.assertEqual(strip_private("普通文本，无标签"), ("普通文本，无标签", False))
         self.assertEqual(strip_private("code = 5 < 10 > 3"), ("code = 5 < 10 > 3", False))
-        # 含裸 <private> 字样的文本按失败关闭处理，绝不原样放行
-        with self.assertRaises(PrivateTagError):
-            strip_private("code = `<private>`")
+
+    def test_a_tag_inside_backticks_is_only_mentioned(self):
+        mention = "写成 `<private>`…`</private>` 就不会存"
+        self.assertEqual(strip_private(mention), (mention, False))
+        self.assertEqual(strip_private(mention + "<private>密</private>"), (mention, False))
+        for text in ("`<private> 只有一侧", "<private>` 只有一侧"):
+            with self.assertRaises(PrivateTagError):
+                strip_private(text)
+
+    # --- 对话原文：标签没写完整也不整条放弃，但宁可少留 ---
+    def test_public_part_keeps_what_is_surely_not_private(self):
+        for text, expected in (("一<private>密</private>二", ("一二", True)),
+                               ("没有标签", ("没有标签", True)),
+                               ("提到 `<private>` 而已", ("提到 `<private>` 而已", True)),
+                               ("前面<private>没写完", ("前面", False)),
+                               ("分不清</private>后面", ("后面", False)),
+                               ("甲<private>密<private>密</private>还是密", ("甲", False)),
+                               ("甲</private>乙<private>密</private>丙<private>密", ("乙丙", False)),
+                               ("<private>全是密的", ("", False))):
+            with self.subTest(text=text):
+                self.assertEqual(public_part(text), expected)
 
 
 class SanitizeUntrusted(unittest.TestCase):
@@ -303,6 +321,10 @@ class LocaleStrings(unittest.TestCase):
             "setup_language", "setup_actor", "setup_remote", "setup_first", "setup_domain",
             "setup_next", "setup_baseline", "setup_baseline_invalid", "setup_entry",
             "kb_home", "kb_catalog", "kb_archive", "kb_changelog", "kb_pending", "kb_about",
+            "setup_entry_actor", "setup_entry_role", "setup_entry_no_actor", "entry_rule", "setup_entry_pages",
+            "setup_hook_attached", "setup_hook_trust", "setup_hook_removed", "setup_hook_missing", "setup_hook_manual",
+            "setup_entry_find", "setup_entry_overview", "setup_attach_first", "setup_keep_defaults",
+            "setup_no_identity", "kb_overview", "kb_overview_summary", "kb_overview_text",
             "kb_communication", "kb_communication_summary", "kb_pending_text", "kb_rules",
         }
         self.assertEqual(set(kb_locale._STRINGS["zh"]), set(self.ZH) | setup_keys)

@@ -69,7 +69,7 @@ def rehearse(dest):
     out, restored = dest / "试迁", dest / "恢复"
     original = {}
     for card in sorted((root / "tasks").rglob("*.md")):
-        if card.name in ("INDEX.md", "ARCHIVE.md"):
+        if card.name in ("INDEX.md", "ARCHIVE.md", "CURRENT.md"):
             continue
         target = data / card.relative_to(root)
         target.parent.mkdir(parents=True, exist_ok=True)

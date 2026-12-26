@@ -15,7 +15,7 @@ except ImportError:
 BASE = Path(__file__).resolve().parent.parent
 LANGUAGE_LINE = (
     '- **语言约定**：一律使用 **简体中文** 回复用户并编写任务卡标题与正文'
-    '（可通过 `tools/setup.py --lang "<任意语言>"` 随时修改）。目录名、文件名、卡号与元数据键名保持英文 ASCII。'
+    '（可通过 `tools/setup.py --lang "<任意语言>"` 随时修改）。目录名、文件名、卡号与元数据键名保持英文 ASCII，知识库里给本人看的页面除外，用本人的语言起名。'
 )
 
 
@@ -59,7 +59,8 @@ class WorkspaceTest(unittest.TestCase):
 class SetupExtensions(WorkspaceTest):
     def assert_layout(self, lang, home, index, changelog, pending, about, communication, archive):
         self.setup_cli("--knowledge", "cards", "--lang", lang)
-        expected = {home, index, changelog, pending, "AGENTS.md", about, archive, ".agent-work"}
+        overview = "全局速览.md" if home.startswith("首页") or index == "目录.md" else "Overview.md"
+        expected = {home, index, changelog, pending, overview, "AGENTS.md", about, archive, ".agent-work"}
         self.assertEqual({p.name for p in self.kb.iterdir()}, expected)
         self.assertTrue((self.kb / about / communication).is_file())
         self.assertTrue((self.kb / archive).is_dir())
@@ -67,6 +68,8 @@ class SetupExtensions(WorkspaceTest):
         self.assertIn("0 个必须修", status.stdout)
         entry = self.root / "AGENTS.md"
         self.assertEqual(entry.read_bytes().count(f"knowledge/{index}".encode()), 1)
+        self.assertEqual(entry.read_bytes().count(f"knowledge/{overview}".encode()), 1)
+        self.assertIn(f"[[{overview[:-3]}]]", (self.kb / index).read_text(encoding="utf-8"))
         for name in ("CLAUDE.md", "GEMINI.md"):
             self.assertEqual(entry.read_bytes(), (self.root / name).read_bytes())
         before = entry.read_bytes()
@@ -100,11 +103,12 @@ class SetupExtensions(WorkspaceTest):
         self.assertFalse(show["configured"])
         self.assertEqual(show["ask_before_setup"], ["knowledge", "raw", "entry_scope"])
         self.assertEqual(show["raw"], "off")
-        result = self.setup_cli("--knowledge", "off", "--raw", "on")
+        result = self.setup_cli("--knowledge", "off", "--raw", "on", "--entry-scope", "local")
         self.assertNotIn("如果还没问过用户", result.stdout)
         show = json.loads(self.run_cli("setup.py", "--show").stdout)
         self.assertTrue(show["configured"])
         self.assertEqual(show["ask_before_setup"], [])
+        self.assertEqual((show["entry_scope"], show["attached_entries"]), ("local", []))
         self.assertEqual(show["raw"], "on")
         self.assertEqual(show["knowledge"], "off")
 
@@ -231,6 +235,13 @@ class ExternalEntry(WorkspaceTest):
     START = b"<!-- contextseed:entry:start -->"
     END = b"<!-- contextseed:entry:end -->"
 
+    def setUp(self):
+        super().setUp()
+        self.setup_cli("--knowledge", "off", "--raw", "off", "--entry-scope", "local")
+
+    def show(self):
+        return json.loads(self.run_cli("setup.py", "--show").stdout)
+
     def test_append_update_and_remove_preserve_original_bytes(self):
         target = self.write("project/AGENTS.md", "")
         for original in (b"rules\r\n\r\nother\r\n", b"rules\r\nlast line",
@@ -241,7 +252,7 @@ class ExternalEntry(WorkspaceTest):
                 attached = target.read_bytes()
                 self.assertTrue(attached.startswith(original))
                 self.assertEqual(attached.count(self.START), 1)
-                self.assertIn("涉及跨对话任务".encode(), attached)
+                self.assertIn("发消息、发邮件、改配置、定方案".encode(), attached)
                 self.assertIn((self.root.resolve() / "AGENTS.md").as_posix().encode(), attached)
                 self.assertIn(b"/tools/tm.py", attached)
                 self.assertIn(b"/tools/context.py", attached)
@@ -254,7 +265,7 @@ class ExternalEntry(WorkspaceTest):
                 result = self.run_cli("setup.py", "--remove-entry", str(target))
                 self.assertIn("未发现受管标记块", result.stdout)
                 self.assertEqual(self.snapshot(), before)
-        self.assertFalse((self.root / ".tm-local.json").exists())
+        self.assertEqual(self.show()["attached_entries"], [])
 
     def test_update_after_move_and_language_change_keeps_both_sides(self):
         prefix = b"# User rules\r\n\r\n"
@@ -265,12 +276,14 @@ class ExternalEntry(WorkspaceTest):
         target.write_bytes(old + suffix)
         moved = self.root / "moved sample"
         moved.mkdir()
-        self.run_cli("setup.py", "--attach-entry", str(target), "--lang", "English",
-                     env=dict(self.env, TM_ROOT=str(moved)))
+        (moved / "AGENTS.md").write_bytes((self.root / "AGENTS.md").read_bytes())
+        moved_env = dict(self.env, TM_ROOT=str(moved))
+        self.run_cli("setup.py", "--yes", "--knowledge", "off", "--raw", "off", env=moved_env)
+        self.run_cli("setup.py", "--attach-entry", str(target), "--lang", "English", env=moved_env)
         updated = target.read_bytes()
         self.assertTrue(updated.startswith(prefix + self.START + b"\r\n"))
         self.assertTrue(updated.endswith(self.END + b"\r\n" + suffix))
-        self.assertIn(b"For cross-chat tasks, lasting preferences", updated)
+        self.assertIn(b"**Check before acting, never from memory**", updated)
         self.assertIn(f'python3 "{moved.resolve().as_posix()}/tools/tm.py"'.encode(), updated)
         self.assertNotEqual(updated, old + suffix)
         self.assertEqual(updated.count(self.START), 1)
@@ -310,8 +323,6 @@ class ExternalEntry(WorkspaceTest):
 
     def test_rejects_self_targets_and_unrelated_options(self):
         target = self.write("project/note.md", "Original rule\n")
-        for name in ("CLAUDE.md", "GEMINI.md"):
-            self.write(name, "Original root rule\n")
         before = self.snapshot()
         for operation in ("--attach-entry", "--remove-entry"):
             for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
@@ -320,7 +331,8 @@ class ExternalEntry(WorkspaceTest):
                     self.assertEqual(self.snapshot(), before)
         for conflicting in (("--remove-entry", str(target)), ("--yes",),
                             ("--first-domain", "misc"), ("--first-slug", "first-task"),
-                            ("--first-next", "梳理第一步"), ("--role", "daily"), ("--show",),
+                            ("--first-next", "梳理第一步"), ("--role", "absent"), ("--show",), ("--verify",),
+                            ("--mode", "roles"), ("--change-defaults",), ("--print-entry",),
                             ("--knowledge", "off"), ("--raw", "off"), ("--clean-demo",)):
             with self.subTest(conflicting=conflicting):
                 self.run_cli("setup.py", "--attach-entry", str(target), *conflicting, code=2)
@@ -460,6 +472,36 @@ class RawTrace(WorkspaceTest):
         self.assertNotIn(other, result)
         self.assertIn("引用知识定稿：#1\n", result)
         self.assertEqual(before, self.snapshot())
+
+    def test_a_shortened_anchor_finds_the_line_and_its_cards(self):
+        self.setup_cli("--knowledge", "cards")
+        full, short = "omb:abc12345#0f1e2d3c-aaaa-4bbb-8ccc-0123456789ab", "omb:abc12345#0f1e2d3c"
+        self.write("raw/sample/2026-12.jsonl", self.raw_line(full, "提问的卡片") + self.raw_line(full + "-answer", "选了第二个")
+                   + self.raw_line("omb:abc12345#456", "另一条"))
+        long_form, short_form = self.new_card("long-form", "--source", full), self.new_card("short-form", "--summary", f"见 {short}。")
+        for ref in (short, full):
+            out = self.run_cli("tm.py", "trace", "--ref", ref, "--context", "0").stdout
+            self.assertIn("提问的卡片", out)
+            self.assertNotIn("未找到", out)
+            self.assertIn(long_form, out)
+            self.assertIn(short_form, out)
+        self.assertIn("选了第二个", self.run_cli("tm.py", "trace", "--ref", short, "--context", "0").stdout)
+        self.assertIn("提问的卡片", self.run_cli("tm.py", "trace", short_form).stdout)
+        self.assertIn("本机 raw/ 未找到", self.run_cli("tm.py", "trace", "--ref", "omb:abc12345#45").stdout)
+        self.write("raw/sample/2026-11.jsonl", "".join(self.raw_line(f"{short}-{n}", "同头") for n in range(3)))
+        self.assertIn("写得太短，对得上 5 条", self.run_cli("tm.py", "trace", "--ref", short).stdout)
+
+    def test_long_neighbours_are_shortened_but_the_line_asked_for_is_whole(self):
+        def message(number, text):
+            row = json.loads(self.raw_line(f"omb:sample01#{number}", text))
+            return json.dumps(row | {"ts": f"2026-12-20T10:0{number}:00+08:00"}, ensure_ascii=False) + "\n"
+        self.write("raw/sample/a.jsonl", message(1, "开头" + "铺垫" * 2000 + "要刷浅绿色吗？") + message(2, "好" + "字" * 4000 + "完"))
+        out = self.run_cli("tm.py", "trace", "--ref", "omb:sample01#2").stdout
+        self.assertIn("要刷浅绿色吗？", out)
+        self.assertIn("trace --ref omb:sample01#1 --context 0", out)
+        self.assertLess(out.count("铺垫"), 600)
+        self.assertIn("好" + "字" * 4000 + "完", out)
+        self.assertEqual(self.run_cli("tm.py", "trace", "--ref", "omb:sample01#1", "--context", "0").stdout.count("铺垫"), 2000)
 
     def test_explicit_anchors_do_not_match_device_names_or_url_schemes(self):
         sys.path.insert(0, str(BASE))
@@ -624,8 +666,8 @@ class OpenMausBotAdapter(WorkspaceTest):
         self.run_export(directory)
         rows = [json.loads(line) for line in self.feed().read_text().splitlines()]
         self.assertEqual([(row["speaker"], row["text"]) for row in rows],
-                         [("user", "示例用户文字"), ("assistant", "示例助手文字"),
-                          ("assistant", "无 kind 的普通文本")])
+                         [("user", "示例用户文字"), ("assistant", "［示例助手］示例助手文字"),
+                          ("assistant", "［示例助手］无 kind 的普通文本")])
         self.assertNotIn("synthetic-bot", self.feed().read_text())
 
     def test_bot_directory_reads_each_thread_and_validates_manifests(self):
@@ -671,23 +713,24 @@ class OpenMausBotAdapter(WorkspaceTest):
         ])
         before = self.snapshot()
         preview = self.run_export(directory, "--since-ms", str(self.AT), "--dry-run")
-        self.assertIn("预览新增 2 条，跳过 7 条", preview.stdout)
+        self.assertIn("预览新增 3 条，跳过 6 条", preview.stdout)
         self.assertEqual(self.snapshot(), before)
         self.assertFalse((self.root / "raw").exists())
         result = self.run_export(directory, "--since-ms", str(self.AT), "--scope", "sample")
-        self.assertIn("新增 2 条，跳过 7 条", result.stdout)
-        self.assertIn("私密标签未成对，已跳过 1 条", result.stderr)
-        self.assertIn("疑似凭据，已跳过 1 条", result.stderr)
+        self.assertIn("新增 3 条，跳过 6 条", result.stdout)
+        self.assertIn("只存了能确定不私密的部分：1 条", result.stderr)
+        self.assertIn("疑似凭据，没有存：1 条", result.stderr)
         self.assertNotIn(suspect, result.stderr)
         feed = self.feed()
         rows = [json.loads(line) for line in feed.read_text().splitlines()]
-        self.assertEqual({row["id"] for row in rows}, {"omb:sample01#1", "omb:sample01#2"})
+        self.assertEqual({row["id"] for row in rows}, {"omb:sample01#1", "omb:sample01#2", "omb:sample01#4"})
+        self.assertEqual(rows[2]["text"], "文本\n［私密标签没写完整，有一段没存］")
         for row in rows:
             self.assertEqual(set(row), {"id", "topic", "text", "scope", "date", "speaker",
                                         "source_app", "thread", "ts"})
             self.assertEqual(row["scope"], "sample")
             self.assertEqual(row["source_app"], "openmausbot")
-        self.assertEqual([row["speaker"] for row in rows], ["user", "assistant"])
+        self.assertEqual([row["speaker"] for row in rows], ["user", "assistant", "user"])
         self.assertNotIn(marker, feed.read_text())
         self.assertNotIn(suspect, feed.read_text())
         self.assertEqual(feed.stem, rows[0]["date"][:7])
@@ -697,7 +740,7 @@ class OpenMausBotAdapter(WorkspaceTest):
         self.assertEqual(self.snapshot(), saved)
         self.setup_cli("--knowledge", "cards")
         collect = self.run_cli("context.py", "collect", "--feed", str(feed), "--once", "合成试验许可")
-        self.assertIn("新增候选 2", collect.stdout)
+        self.assertIn("新增候选 3", collect.stdout)
         queue = self.run_cli("context.py", "queue", "--scope", "sample").stdout
         self.assertIn("source_app=openmausbot", queue)
         self.assertIn("speaker=assistant", queue)
@@ -740,7 +783,7 @@ class OpenMausBotAdapter(WorkspaceTest):
         self.assertEqual(self.snapshot(), before)
         self.assertFalse((self.root / "raw/openmausbot").exists())
 
-    def test_blocks_forbidden_words_and_unusable_encoded_text_before_storage(self):
+    def test_forbidden_words_are_blocked_and_damaged_text_is_kept(self):
         self.setup_cli("--knowledge", "cards", "--exclude", "样例禁记词")
         directory = self.export_directory([
             self.message(1, "公开合成样例"),
@@ -748,12 +791,12 @@ class OpenMausBotAdapter(WorkspaceTest):
             self.message(3, "故障编码\ufffd"),
         ])
         result = self.run_export(directory)
-        self.assertIn("新增 1 条，跳过 2 条", result.stdout)
+        self.assertIn("新增 2 条，跳过 1 条", result.stdout)
         self.assertIn("命中本机禁记范围", result.stderr)
         self.assertNotIn("样例禁记词", result.stderr)
         collected = self.run_cli("context.py", "collect", "--feed", str(self.feed()),
                                  "--once", "合成试验许可")
-        self.assertIn("新增候选 1", collected.stdout)
+        self.assertIn("新增候选 2", collected.stdout)
 
     @unittest.skipUnless(os.name == "posix", "requires a POSIX executable fixture")
     def test_host_cli_uses_selectors_and_cleans_temporary_staging(self):

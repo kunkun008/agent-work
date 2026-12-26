@@ -273,6 +273,12 @@ def short_page_layout(root: Path, lang=None) -> bool:
             and (root / t("kb_archive", locale)).is_dir())
 
 
+def catalog_page(root: Path) -> Path | None:
+    """The contents page that kb_lint writes, for a folder that uses the short-page layout."""
+    locale = layout_locale(root, "zh")
+    return root / (t("kb_catalog", locale) + ".md") if short_page_layout(root, locale) else None
+
+
 def visible_pages(root: Path):
     for directory, subdirs, names in os.walk(root):
         base = Path(directory)

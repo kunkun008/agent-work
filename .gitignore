@@ -24,8 +24,11 @@ artifacts/*
 # Obsidian client settings (optional local graph preferences)
 .obsidian/
 
-# Local knowledge and raw conversation archives are never implicitly published
+# Local knowledge is never implicitly published
 knowledge/
 **/.agent-work/
 /knowledge/.agent-work/writer.lock
 .migration/
+
+# Bot deliverables stay on this device, except text files registered on a card with `tm.py out` (without --private)
+bots/

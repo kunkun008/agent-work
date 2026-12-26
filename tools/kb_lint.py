@@ -112,6 +112,10 @@ def audit(root, a=None, *, write=False, create_only=False):
             keys |= {p.stem, rel(p)[:-3]}
         for key in keys:
             names.setdefault(key.casefold(), []).append(p)
+    if a.write and index not in text:
+        # The catalog is about to be created, so links to it are not broken.
+        for key in (index.name, index.stem):
+            names.setdefault(key.casefold(), []).append(index)
     stems = {}
     for p in pages:
         stems.setdefault(p.stem.casefold(), []).append(p)
@@ -156,6 +160,15 @@ def audit(root, a=None, *, write=False, create_only=False):
         if len(parts) > 1:
             groups.setdefault(parts[0], []).append(p)
     out = [f"# {index.stem}", ""]
+    overview = root / (kb_locale.t("kb_overview", locale) + ".md")
+    if overview in text:
+        for key in ("summary", "updated", "status"):
+            if not meta[overview].get(key):
+                errors.append(f"缺少 {key}：{rel(overview)}")
+        if len(text[overview]) > a.max_chars:
+            hints.append(f"偏长，考虑拆分：{rel(overview)}（{len(text[overview])} 字）")
+        out += [f"- [[{overview.stem}]]：{meta[overview].get('summary', '')}"
+                f"（{meta[overview].get('updated', '')}）", ""]
     generated_prefixes = []
     for group, members in sorted(groups.items()):
         if group == a.archive:

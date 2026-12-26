@@ -3,6 +3,7 @@
 契约 1 实现：
 - PrivateTagError(ValueError)：隐私标签失败关闭错误。
 - strip_private(text) -> (cleaned, all_private)
+- public_part(text) -> (kept, whole)
 - sanitize_untrusted(text) -> str
 - fence_untrusted(text, label="历史参考数据") -> str
 """
@@ -10,15 +11,15 @@ from __future__ import annotations
 
 import re
 
-__all__ = ["PrivateTagError", "strip_private", "sanitize_untrusted", "fence_untrusted"]
+__all__ = ["PrivateTagError", "strip_private", "public_part", "sanitize_untrusted", "fence_untrusted"]
 
 
 class PrivateTagError(ValueError):
     """隐私标签未闭合 / 多余闭合 / 交叉嵌套时抛出（fail-closed）。"""
 
 
-# 大小写不敏感的 <private> / </private> 标签，允许标签内少量空白
-_TAG_RE = re.compile(r"</?\s*private\s*>", re.IGNORECASE)
+# 大小写不敏感的 <private> / </private> 标签，允许标签内少量空白。两侧都是反引号时只是提到标签，不算标签。
+_TAG_RE = re.compile(r"(?<!`)</?\s*private\s*>|</?\s*private\s*>(?!`)", re.IGNORECASE)
 
 # 规格指定的危险双向控制字符
 _BIDI_CHARS = frozenset(
@@ -41,8 +42,33 @@ def _is_close_tag(tag: str) -> bool:
     return tag.replace(" ", "").startswith("</")
 
 
+def _outside(text: str) -> tuple[str, bool, str]:
+    """(确定不在私密段里的文字, 有没有开始标签, 哪个标签不成对)。标签不成对时宁可少留。"""
+    out: list[str] = []
+    start = depth = 0
+    tagged, broken = False, ""
+    for m in _TAG_RE.finditer(text):
+        if not _is_close_tag(m.group(0)):
+            if depth == 0:
+                out.append(text[start : m.start()])
+            depth += 1
+            tagged = True
+        elif depth:
+            depth -= 1
+            start = m.end()
+        else:
+            # 开始标签不见了，前面哪一段是私密的已经分不清，只留后面的。
+            out, start = [], m.end()
+            broken = f"多余的闭合标签 </private>（位置 {m.start()}）"
+    if depth:
+        broken = f"未闭合的 <private> 标签（残留层级 {depth}）"
+    else:
+        out.append(text[start:])
+    return "".join(out), tagged, broken
+
+
 def strip_private(text: str) -> tuple[str, bool]:
-    """剥离所有 `<private>...</private>` 区间。
+    """剥离所有 `<private>...</private>` 区间，写任务卡和知识库时用。
 
     - 标签大小写不敏感，支持合法多层嵌套（嵌套区间一并剥离）。
     - 失败关闭：未闭合的 `<private>`、多余的 `</private>` 一律抛 PrivateTagError，
@@ -52,33 +78,16 @@ def strip_private(text: str) -> tuple[str, bool]:
     """
     if not isinstance(text, str):
         raise PrivateTagError(f"strip_private 只接受 str，收到 {type(text).__name__}")
+    cleaned, tagged, broken = _outside(text)
+    if broken:
+        raise PrivateTagError(broken)
+    return cleaned, tagged and not cleaned.strip()
 
-    out: list[str] = []
-    depth = 0
-    keep_start = 0
-    had_open = False
 
-    for m in _TAG_RE.finditer(text):
-        if _is_close_tag(m.group(0)):
-            if depth == 0:
-                raise PrivateTagError(f"多余的闭合标签 </private>（位置 {m.start()}）")
-            if depth == 1:
-                # 最外层闭合：丢弃整段私密内容
-                keep_start = m.end()
-            depth -= 1
-        else:
-            if depth == 0:
-                out.append(text[keep_start : m.start()])
-                keep_start = m.end()
-                had_open = True
-            depth += 1
-
-    if depth != 0:
-        raise PrivateTagError(f"未闭合的 <private> 标签（残留层级 {depth}）")
-
-    out.append(text[keep_start:])
-    cleaned = "".join(out)
-    return cleaned, (had_open and cleaned.strip() == "")
+def public_part(text: str) -> tuple[str, bool]:
+    """存对话原文时用，返回 (能确定不私密的部分, 标签是否都成对)。标签没写完整也不整条放弃。"""
+    kept, _, broken = _outside(text)
+    return kept, not broken
 
 
 def sanitize_untrusted(text: str) -> str:

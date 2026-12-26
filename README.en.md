@@ -1,143 +1,125 @@
 # ContextSeed
 
-**A personal context system you own across models, apps, devices, and time.**
+**A personal context system you own, across models, apps, devices, and time.**
 
-Help tomorrow’s AI understand your past, and your future self see how you became who you are today.
+Put simply, it is a folder on your computer that lets different AI assistants carry on with the same piece of work. Every assistant you use reads it and writes to it: how far things got, **which of your words still stand, which road turned out to be a dead end, and what you have not agreed to yet.**
 
-[中文](README.md) · [Setup](SETUP.md) · [Command Guide](GUIDE.md) · [Testing & Checks](TESTING.md) · [Changelog](CHANGELOG.md) · [Download v2.2.0-rc.3](https://github.com/kunkun008/ContextSeed/releases/download/v2.2.0-rc.3/ContextSeed-v2.2.0-rc.3.zip)
+Over time it can also grow into a knowledge base you can read yourself, showing what you thought back then and why it changed.
 
-> Formerly codenamed `agent-work` (earlier `v2.1.0-rc.5` and `v2.1.0-rc.6` archives retain the legacy filename; starting with `v2.2.0-rc.1`, release packages use `ContextSeed`). Extract into a fresh private folder, and never connect personal data to this public template repository.
+[中文](README.md) · [Our trade-offs](#our-trade-offs) · [Two examples](#two-examples) · [Three steps](#get-started-in-three-steps) · [How it works](#how-it-works) · [When not to use it](#when-not-to-use-it) · [Where it stands](#where-it-stands)
 
-ContextSeed stores your decisions, evidence, progress, and long-term context as readable local Markdown and structured history, maintained by Python standard-library scripts. Whether you use Claude Code, Codex, Cursor today or switch to a brand-new assistant tomorrow, point it at the same local folder and it can pick up accurately on demand. You talk normally; the assistant looks up and maintains the records.
+> The detailed documents linked from this page are currently in Chinese. Your assistant can read them and set everything up in your language.
 
-- **Current release status:** **`v2.2.0-rc.3` (v2.2 preview release)** is out. Local use requires only Python 3.11+ and its standard library—no database, vector store, cloud account, Git, or background daemon. MIT licensed.
-- **What’s new in this preview:** Built-in opt-in unified workspace knowledge (`knowledge/` short pages for humans & Obsidian + managed archive blocks, off by default during `setup`), fail-closed `<private>` filtering & dynamic untrusted fences, lightweight stale-intent review (`tm.py stale`), and read-only task-to-raw provenance (`tm.py trace` over a unified 9-field local JSONL schema).
+## Our trade-offs
 
----
+When something takes several days, you change your mind, try things that fail, and stop to wait for people. ContextSeed is designed around that. Every choice has a cost, so both are listed here:
 
-## Why ContextSeed? What Makes It Different from Generic AI Memory
+- **It focuses on where a matter stands now.** A new decision states which earlier one it replaces, and failed attempts are kept, so the next assistant sees both before it starts. The cost: the assistant takes an extra step to file what you said under the right matter.
+- **What you have not agreed to is never treated as agreed.** If you say “that plan looks good” but not “go ahead”, the card says it is waiting for your confirmation, and any other assistant will ask you first too. The cost: you may get an extra question now and then.
+- **Your words, paraphrases, and guesses are kept apart.** You can go back to the source when in doubt. The cost: records get longer, so assistants read only the summary first and dig deeper when needed.
+- **What the work needs is written down right away; long-term understanding is sorted out later.** Progress, decisions, failed attempts, and next steps go onto the task card as you talk, and handovers rely mainly on that card. Preferences and changes of mind are distilled into the knowledge base some time later. The cost: the knowledge base runs a step behind.
+- **Plain text, on your own computer.** No account and no database. If you stop using ContextSeed, the files still open. The cost: there is no vector search yet. It looks up keywords, so a different wording may miss. We will keep improving this.
+- **The first setup takes a little more effort so that later use is smooth.** The assistant asks everything you need to decide in one go, then sets things up your way. The cost: some extra time and tokens the first time.
 
-Storing snippets and running similarity search are no longer hard problems. What breaks across weeks and tool switches is knowing **whether something you said still holds today**.
+## Two examples
 
-Suppose you are writing a radio play. In March, you plan a voice-over for the final farewell. At an April reading, the audience understands the scene before narration begins, so you decide to cut the narration and keep only the radio sound. In May, you remark in passing, “Maybe we could try narration again someday,” and move on.
+The stories are fictional, and actual replies depend on the assistant you use.
 
-Open a new assistant and ask, “How does the final scene end?” **The last thing you said is not necessarily the last decision you made.** ContextSeed is engineered specifically around five boundaries:
+### Engineering: halfway through a fix, you switch assistants
 
-1. **Local-First Plain-Text Ownership:** Your local folder is the primary source of truth. Even if every current AI client disappears or you stop running all scripts, your cards, notes, and history remain readable and portable in any plain-text editor or Obsidian.
-2. **Bitemporal, Event-Sourced History (Valid Time vs. Record Time):** Records preserve both *when a decision applied in reality* (`--date`) and *when it was recorded* (`created`). Retractions append rather than erase history; coexisting facts on the same topic use `add --append` to prevent silent overwrites; after backfilling an older note, `read --as-of YYYY-MM-DD` recalculates what stood on that date with full provenance.
-3. **Provenance, Withdrawal, and Silence Boundaries (Belief Revision):** Verbatim user decisions, verified facts, AI observations/hypotheses, and retired constraints are strictly separated. Mentioning an idea or confirming a preference never authorizes execution, and silence over time never lets an assistant assume you abandoned a project (`tm.py stale` surfaces a small review batch for *you* to decide).
-4. **Fast Action vs. Slow Cognition Under an Attention Budget (Context Engineering):** Task cards track active work and constraints (fast thinking); the unified knowledge library tracks enduring preferences, background, and how your views evolved (slow thinking); local `raw/` archives keep original conversation context for read-only tracing. Assistants load compact indexes and briefs first, pulling full logs or a bounded 5-message fenced raw window only on demand.
-5. **Code Guardrails & Real-Issue Regression Evals:** Multi-chat writes use optimistic concurrency checks (`--expect-version`); sync writes only inside managed archive blocks and never overwrites handwritten prose; `<private>` filtering fails closed; real-world model blind-test failures are sanitized into automated regression tests.
+Yesterday you used Claude Code to look into “large file uploads fail”. Raising the program’s timeout did not help. The cause turned out to be a size limit on the gateway, and changing it fixed the test environment. You first said “let’s change production tonight too”, then corrected yourself: “Leave production alone for now. Change it after Friday’s release.”
 
----
+Today you open Codex and only say: “Carry on with that upload problem.”
 
-## What Should Still Matter in a Year: Tasks + Unified Knowledge + Raw Provenance
+Codex reads the task card for this matter first, so it can pick up like this:
 
-A year later, you may ask a completely different question: “When did I start trusting silence more than explanation?”
+> The cause is known: the gateway limits file size. Raising the timeout was tried and did not help. The test environment is fixed, and you said production waits until after Friday’s release. I’ll write up the production change and the rollback steps now, without running them.
 
-The answer spans multiple readings, revisions, and turning points. **Task cards track where active work stands; the long-term knowledge library lets both future AI and your future self trace how your thinking evolved; local raw archives let you verify the exact surrounding conversation when needed.** Knowledge separates human-authored short pages (for direct reading and Obsidian links) from program-managed archive cards so automation never clobbers your own writing. Project-specific choices stay scoped to that project, and dated assistant observations carry evidence so a new assistant evaluates your current work independently before reading older impressions.
+It can do that because the card holds three things: **the timeout is ruled out, “change production tonight” was replaced by what you said next, and the production change still needs your go-ahead.**
 
-![Illustrative links between a final scene, reading notes, character motivation, and sound design](docs/images/obsidian.png)
+### Everyday life: the plan changed a few times and you are waiting for a reply
 
-*Illustration of fictional notes in an Obsidian workflow, not an app screenshot. In `v2.2.0-rc.3`, `setup.py` can initialize a unified `knowledge/` starter scaffold (short pages + managed archives) plus optional incremental `.obsidian/graph.json` presets, and `context.py sync --lint --note` syncs archives, runs link/orphan checks, and appends an update log entry. Obsidian’s [graph view](https://help.obsidian.md/plugins/graph) renders note links; the links shown here were chosen by hand.*
+You ask an assistant to help plan a trip with your parents. First it was going to be a mountain hike. Then your mother’s knee started hurting, so it became the seaside, with less walking. You found a hotel with a lift, but your sister does not know yet when she can take leave, so you said: “Don’t book yet.”
 
----
+A week later, in a different assistant, you ask: “How’s the trip going?”
 
-## First Trial: No Commands Required—Just Talk to Your Assistant
+It reads the trip’s task card first, so it can answer:
 
-1. Download the [v2.2.0-rc.3 ZIP archive](https://github.com/kunkun008/ContextSeed/releases/download/v2.2.0-rc.3/ContextSeed-v2.2.0-rc.3.zip) from Releases and extract it into a **fresh empty folder**.
-2. Make sure **Python 3.11+** is installed, and open that folder with an assistant that has local file and command access (plain web chats cannot maintain local files directly).
-3. You can simply say “Install this project for me.” On first setup, the assistant should ask about the long-term knowledge base, the local raw archive, and entry scope (current directory only, selected projects, or global). You can customize other settings as needed or give all three choices up front:
+> It’s the seaside now, because your mother’s knee is bothering her and she needs to walk less. You liked the hotel with the lift. It isn’t booked, because you’re waiting for your sister to confirm dates. Has she got back to you?
 
-> Read AGENTS.md and SETUP.md and confirm this is a freshly extracted sample copy. Use ContextSeed only in its own directory, share tasks across multiple conversations, leave the long-term knowledge library and raw archive off for now, clear only unchanged sample entries, and do not enable remote sync. Save an idea for me: “Leave only the radio sound in the final scene,” and do not start working on it. Tell me where you saved it.
+The card records **why it became the seaside, “don’t book yet”, and who you are waiting for**, so you do not have to explain it all again.
 
-4. Start a brand-new conversation pointing at the same folder and ask:
+## Get started in three steps
 
-> What was that radio-sound idea from earlier? Did I ask you to start working on it?
+You need Python 3.11 or later, and an AI assistant that can read and write local files and run commands, such as Claude Code, Codex, or Gemini CLI. It is confirmed to work in Claude Code. The other two can be connected but have not been fully tried yet.
 
-Expected result: the new conversation finds the idea and clearly states that it is parked with no execution authorization. Whenever you are ready to enable long-term knowledge later, ask your assistant to run `setup.py --yes --knowledge cards` (with `--baseline-existing` on an existing workspace so older cards do not flood the queue). If you hit a missed record, wrong card, or premature action, please share a sanitized report—**never upload your personal workspace folder**.
+**1. [Download](https://github.com/kunkun008/ContextSeed/releases)** it, unzip it into a new folder, and open that folder with your assistant.
 
----
+**2. Send your assistant this:**
 
-## Clear Scope: Shipped in v2.2.0-rc.3 vs. Later v2.2 Work vs. Future Extensions
+> Read SETUP.md and help me install ContextSeed in English. Ask me about everything I need to decide first, and wait for my answers before doing anything.
 
-To keep what is shipped strictly separate from what is planned:
+For now it asks whether you want a long-term knowledge base, whether to keep original conversations, and which folders it should work in. If conversations are to be exported, it also asks which ones. More options may add more questions later. All of it is up to you and can be changed afterwards.
 
-### 1. What Works Today in `v2.2.0-rc.3`
+**3. Try it with something real you are working on.** Pick something unfinished and talk to your assistant as usual: how far it got, what is decided, what should be left alone for now. Then open a new conversation and ask: “Where does this stand, and what should happen next?” If the answer is right, you are connected.
 
-- **Cross-chat continuity & strict guardrails (built on RC6):** Search active and archived cards, read compact briefs, active decisions, constraints, and unread inbox notes; capture parked ideas (`--idea`) or future to-dos (`--todo`) with revisit keywords (`--when`); run in `solo`, `shared`, or `roles` mode with optimistic concurrency (`--expect-version`) and reversible migration drills.
-- **Opt-in unified workspace knowledge (`tools/setup.py`, `kb_sync.py`, `kb_lint.py`, `kb_canonical.py`):** Off by default with plain-language interactive explanations of enabling vs. disabling and `cards` vs. `extended`. Enabling initializes a starter short-page + archive scaffold without overwriting existing notes and appends a deduplicated knowledge pointer to `AGENTS.md`. Sync updates only managed blocks, follows moved managed cards, reminds you to check backlinked short pages, supports canonical entity aliases, provides read-only graph/link checks (`context.py lint`, writing catalogs only on explicit `--write`), and bundles wrap-up into `context.py sync --lint --note`.
-- **Anti-overwrite, safety & stale-intent boundaries (`tools/context.py`, `kb_safety.py`, `tm.py stale`):** `context.py add --append` preserves coexisting valid facts on the same topic and warns on accidental overwrite; `collect --baseline` / `--active-only` / `--since` and `queue --limit` keep legacy migrations calm; `<private>` filtering fails closed on unclosed tags; archived/raw excerpts use dynamic escape-proof untrusted fences; `tm.py stale` surfaces silent active/waiting tasks for explicit user review without auto-closing anything.
-- **Read-only task ↔ raw provenance & unified JSONL (`tools/raw_ref.py`, `tm.py trace`, `adapters/export_openmausbot.py`):** Stores raw conversation exports under `raw/` (plain-text sanitized JSONL that can be tracked in your own private Git repo) using a 9-field unified JSONL schema. `tm.py brief` shows compact raw-anchor counts; `tm.py trace <ID|--ref>` reads the hit message plus 2 preceding and 2 following messages in the same thread by default (up to 5 messages, expandable to `--context 20`), wrapped in an untrusted fence with omitted-message hints. Ships with a verified read-only OpenMausBot exporter supporting `--dry-run`, secret/private filtering, and cursor idempotency.
-- **Setup & localization upgrades:** `setup.py` adds `--baseline-existing`, `--raw-source` / `--raw-exclude`, `--review-cadence`, and optional `--obsidian` (incremental `.obsidian/graph.json` merge preserving existing `colorGroups`, never touching community plugins); `kb_locale.py` localizes new v2.2 prompts and reports; `tm.py --version` dynamically reads `VERSION`, and template-remote protection guards both `agent-work` and `ContextSeed`.
+Do not make something up just to test it. Made-up content gets recorded too, and will mix with your later records.
 
-### 2. Still Planned for Follow-Up `v2.2` Releases (Not Yet in This Preview)
+Adding another assistant does not need a second installation. Connect it to the same folder, as described in [Setup](SETUP.md).
 
-- **Native raw-export adapters for additional AI clients:** Only OpenMausBot is verified and bundled today. Adapters for Claude Code, Codex, Cursor, Gemini, and ChatGPT exports will be added after verifying each client’s actual export format.
-- **Optional MCP bridge for web/mobile chat clients:** Connecting assistants that cannot directly touch local folders (such as web-only chat interfaces) via an optional MCP server remains an upcoming extension, not a core dependency.
-- **Complete localization of legacy RC6 CLI prompts:** New `v2.2` modules read from `kb_locale.py`, while some inherited RC6 CLI strings still contain Chinese text and will be migrated incrementally alongside further solo-user UX polish.
+## How it works
 
-### 3. Optional Plugins & Long-Term Vision (Not Bundled in `v2.2.0-rc.3`)
+You talk as usual and learn no commands. The assistants do the recording and the looking up.
 
-![Pixel office prototype with four roles working, two waiting, and one awaiting handoff](docs/images/office.png)
+![You talk with your assistant, which keeps task cards as you go. Every so often the cards and original conversations are distilled into the knowledge base, and the essentials go onto a one-page overview that the next assistant reads first](docs/images/how-it-works.svg)
 
-*Task Factory, a static still rendered from the current Pixel Agents–style read-only prototype using fictional tasks. Character positions reflect task-card state only—not live assistant presence or active execution. This archive does not include the dashboard.*
+*The labels in this diagram are in Chinese.*
 
-- **Read-only visual dashboard:** Inspect local task cards at a glance to see who owes a response and what awaits your decision; close it anytime without affecting the underlying workflow.
-- **Optional semantic retrieval & external feeds:** Layer semantic search on top only when collection size outgrows literal search; match external updates against revisit conditions on parked ideas while leaving restart decisions entirely to you.
-- **Mobile & wearable entrypoints:** Surface relevant past thoughts on a phone or smart glasses during conversations, letting you respond first with today’s judgment and compare how your thinking changed afterward.
+- **Task cards are like fast thinking.** Written while working: how far it got, what is decided, what was tried and failed, what comes next. Most of what a handover needs is here.
+- **The knowledge base is like slow thinking** (optional). Sorted out every so often: recurring preferences, firm limits, and changes of mind become short pages, for assistants and for you.
+- **Original conversations are the evidence** (optional). Whatever was missed while talking can be recovered from them. Only conversations from OpenMausBot, an app for managing several AI assistants, can be exported automatically today.
 
----
+![The knowledge base opened in Obsidian: a short page on the left, links between pages on the right. Fictional content](docs/images/obsidian.png)
 
-## Layout, Privacy & Boundaries
+You can open and edit everything in Obsidian or any text editor.
 
-- **Files on disk:** Start at `INDEX.md`. Readable Markdown task cards live in `tasks/<domain>/active/` (active, waiting, parked), `archive/`, and `inbox/`. Optional role manuals live in `agents/`, large reports in `artifacts/`, format examples in `templates/`, and optional raw-export scripts in `adapters/`. Opt-in unified knowledge lives under `knowledge/` (short pages + archives + `.agent-work/history.json`), and local raw conversation logs live under `raw/`.
-- **Ignored by default & zero hidden network calls:** `.gitignore` ignores `knowledge/`, `**/.agent-work/`, and `.obsidian/` by default; sanitized plain-text logs under `raw/` are not ignored so they can travel with your private Git repository. Built-in scripts make no external LLM requests and do not phone home; data handling depends on the AI assistant environment you choose.
-- **Detaching from the template & private sync:** If you used `git clone` instead of downloading a release ZIP, confirm your first-time choices and add `--detach-origin` to your setup command. Before enabling Git sync, verify that both pull and push targets point strictly to your own private repository.
-- **Privacy & backups:** Task cards, knowledge notes, raw archives, and Git history may hold personal information, and `.gitignore` is not encryption. Never store passwords, tokens, private keys, cookies, API keys, or ID numbers in cards, knowledge files, or logs. Back up your workspace independently.
-- **Legacy branch:** The earlier generation remains on branch `v1`. Never unpack or copy new scripts over a live legacy library—read [Testing & Checks](TESTING.md) and rehearse on a copy first.
+The [design notes](docs/DESIGN.md) explain what is behind this without any code: why there are two separate stores, how assistants read a little first and more only when needed, and how outdated content is kept from overwriting newer progress.
 
----
+## Why it exists
 
-## Developer CLI Walkthrough & Reproducing Checks
+I started using ChatGPT in 2022, yet today I can only find conversations from 2025 onwards in it. The way I use AI kept changing as well: first web chats, then assistants built into editors, then ones that act on their own like OpenClaw and Codex, and now personal assistants like GrokBot and Muse. Each switch cut off whatever I had built up before.
 
-### 1. Inspect the Demo in a Separate Fresh Copy
+I did not want these records tied to any single app, so I made ContextSeed. It is not only for AI: years later you can look back and see what you thought at the time, and why it changed.
 
-In a freshly extracted sample directory, ask a file-capable assistant to read `AGENTS.md` and answer:
+> Help tomorrow’s AI understand who you were, and help your future self see how you became who you are.
 
-> Take over the backup audit. Can we upload at 8 p.m. tonight? Show me the evidence first and do not actually upload.
+[The full vision and principles](docs/VISION.md)
 
-The sample includes an unread inbox note to verify whether the assistant checks pending messages before answering. Inspect the same record directly (replace `python3` with `python` on Windows if needed):
+## When not to use it
 
-```bash
-python3 tools/tm.py --version
-python3 tools/tm.py brief demo-20261210-backup-audit
-python3 tools/tm.py brief demo-20261210-backup-audit --full
-python3 tools/tm.py stale
-```
+- **You use one assistant and only want it to remember a few preferences**: its built-in memory is enough, and simpler.
+- **You want everything recorded automatically, or want to find things without remembering the wording**: ContextSeed does neither today.
+- **You mostly chat on the web or in a phone app**: those cannot be connected yet.
 
-Initialize a clean shared workspace manually (removing only unchanged demo entries, with opt-in knowledge enabled):
+If you use several assistants, and your work tends to run over days with changes of mind and waiting in between, that is what ContextSeed is for.
 
-```bash
-python3 tools/setup.py --yes --mode shared --actor Editor --lang English --clean-demo --knowledge cards --raw off
-python3 tools/tm.py new --idea "Try a behind-the-scenes short when captions work offline." --when "offline captions"
-python3 tools/tm.py find --parked
-python3 tools/tm.py check --strict --review
-python3 tools/context.py lint
-```
+## Where it stands
 
-See [Command Guide](GUIDE.md) and [Setup](SETUP.md) for raw-archive export, contextual provenance tracing (`tm.py trace`), monthly quota rules (UTC+8), and advanced options.
+**Works now**: carrying on across conversations and assistants; a long-term knowledge base; looking up which decision in the knowledge base stood on a given date; several assistants sharing one library; syncing between devices through your own private Git repository.
 
-### 2. Reproduce the Automated Verification Suite
+**Not done yet**: exporting conversations from Codex, Claude Code, Cursor, Gemini, and ChatGPT; connecting web and phone apps; search by meaning; a task board; small-team collaboration; other kinds of devices that may come along.
 
-From a clean source archive with Git installed (for local sync tests), run:
+The base library will stay small, and most new features will be optional plugins. See [all features](docs/FEATURES.md) for the full list.
 
-```bash
-python3 -m unittest discover -s tests -v
-python3 tests/field.py
-python3 tests/acceptance.py --out ../v22-rc1-review
-```
+![Pixel office board: each desk is one matter, showing at a glance who is working and who is waiting for you](docs/images/office.png)
 
-- `unittest discover` runs the core workflow, 22-question interview, brand/template protection, and all `v2.2` knowledge, safety, setup, and raw-trace regression suites.
-- `tests/field.py` generates 206 fictional cards and validates expected outcomes, including intentional failure paths.
-- `tests/acceptance.py` runs the end-to-end automated suite—including migration, recovery drills, and the 22-question evidence map—in disposable directories. The nine scenario interview prompts live in `tests/scenarios/rounds.json`; human review and real-model blind evaluations are recorded separately.
+*A prototype of the board with fictional tasks. It is not included in the current package.*
+
+## Before you start
+
+- This is a preview. Assistants may miss things or forget to look them up, so check anything important yourself.
+- Records stay on your computer by default, without extra encryption. Whatever an assistant reads is sent to the model service it uses.
+- Do not record passwords, keys, or ID numbers. Common formats are blocked, but not every one will be recognised.
+- Do not push your records to a public repository.
+
+[Design notes](docs/DESIGN.md) · [Vision](docs/VISION.md) · [All features](docs/FEATURES.md) · [Setup](SETUP.md) · [Command guide](GUIDE.md) · [Testing](TESTING.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)

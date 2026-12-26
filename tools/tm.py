@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """tm.py — 极简任务记忆工具（纯 Python 标准库，Linux / macOS / Windows 通用）。
 
-7 条日常命令 + 只读 check / stale / trace：
-  new / brief / find / write / note / close / sync / check / stale / trace
+9 条日常命令 + 只读 start / check / stale / trace：
+  start / new / brief / find / write / doc / out / note / close / sync / check / stale / trace
 运行 `python3 tools/tm.py -h` 或 `python3 tools/tm.py <子命令> -h` 查看用法。
 """
 
@@ -12,11 +12,14 @@ import argparse
 import contextlib
 import datetime as dt
 import errno
+import io
 import json
 import os
 import hashlib
+import platform
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -26,11 +29,14 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 if __package__:
-    from . import kb_safety, raw_ref
+    from . import card_merge, kb_safety, raw_ref
+    from .stop_words import effect as decision_effect
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import card_merge
     import kb_safety
     import raw_ref
+    from stop_words import effect as decision_effect
 
 try:
     import fcntl
@@ -50,10 +56,15 @@ ROOT = Path(os.environ.get("TM_ROOT", Path(__file__).resolve().parent.parent)).r
 TASKS_DIR = ROOT / "tasks"
 ARCHIVE_DIR = TASKS_DIR / "archive"
 ARCHIVE_INDEX = TASKS_DIR / "ARCHIVE.md"
+CURRENT_FILE = TASKS_DIR / "CURRENT.md"
 ROLES_DIR = ROOT / "agents"
 INDEX_FILE = ROOT / "INDEX.md"
 LOCK_FILE = ROOT / ".tm.lock"
+PUSH_LOCK = ROOT / ".tm-push.lock"
+PUSH_WAIT = float(os.environ.get("TM_LOCK_TIMEOUT") or 60)
 LOCAL_CFG = ROOT / ".tm-local.json"
+# Written into .gitignore by setup.py --knowledge-git, around the rules that let the knowledge folder in.
+KB_GIT = ("# ContextSeed 知识库随仓库同步 / knowledge travels with this repository: begin", "# ContextSeed: end")
 
 RESERVED_DOMAINS = {"archive", "inbox"}
 ACTIVE_STATUSES = ("waiting", "active", "handoff")
@@ -67,21 +78,101 @@ STATUS_ALIASES = {
 }
 SETTLE_ALIASES = {"none": "none", "无": "none", "pending": "pending", "待": "pending", "done": "done", "已": "done"}
 ALL_SECTIONS = ("摘要", "用户决定", "注意事项", "日志")
+SECTION_ORDER = ("摘要", "成品", "用户决定", "注意事项", "日志")
 SECTION_ALIASES = {
     "summary": "摘要", "state": "摘要", "摘要": "摘要",
     "decisions": "用户决定", "decision": "用户决定", "decide": "用户决定", "用户决定": "用户决定", "决定": "用户决定",
     "notes": "注意事项", "cautions": "注意事项", "pitfalls": "注意事项", "pitfall": "注意事项", "pit": "注意事项", "注意事项": "注意事项", "坑": "注意事项",
     "log": "日志", "logs": "日志", "progress": "日志", "日志": "日志",
 }
+# One matter keeps at most one document per kind. How it is written is up to the author.
+DOC_KINDS = {"research": "调研", "plan": "方案", "fix": "排障", "notes": "记录"}
+DOC_ALIASES = {**{k: k for k in DOC_KINDS}, **{v: k for k, v in DOC_KINDS.items()}, "其他": "notes", "other": "notes"}
+DOC_CHOICES = "调研 / 方案 / 排障 / 记录（含其他）"
+DOC_LIMIT = 512 * 1024
 PENDING_FILE = ROOT / ".tm-pending.json"
+# Finished files. Only clean text goes into Git, everything else leaves its location on the card.
+SYNCED = "随库同步"
+DEVICE = os.environ.get("TM_DEVICE") or platform.node().split(".")[0] or "本机"
+
+
+class Check:
+    """A secret rule that needs more than one pattern. Used like a compiled pattern."""
+
+    def __init__(self, test):
+        self.search = test
+
+
+def secret_link(text: str) -> str | None:
+    """A subscription or webhook address is a credential when it carries a long random part."""
+    for url in re.findall(r"(?i)https?://[^\s<>\"'`，。；、）】」|｜]+", text):
+        path = re.search(r"(?i)/(?:subs?|subscribe|subscription|link|clash|hook|webhooks?|services)/([A-Za-z0-9_/-]{8,})", url)
+        query = re.search(r"(?i)[?&](?:token|access_token|api_?key|secret|password|passwd|pwd|key)=([^&#]{8,})", url)
+        for part in (path, query):
+            if part and any(re.search(r"\d", run) and re.search(r"[A-Za-z]", run)
+                            for run in re.findall(r"[A-Za-z0-9]{8,}", part[1])):
+                return url
+    return None
+
+
+def bank_card(text: str) -> str | None:
+    for m in re.finditer(r"(?<![A-Za-z0-9_./=])(?<![A-Za-z0-9]-)(?:\d{4}([ -]?)\d{4}\1\d{4}\1\d{4}(?:\1\d{1,3})?|3[47]\d{2}([ -]?)\d{6}\2\d{5})(?![A-Za-z0-9_]|[.-]\d)", text):
+        digits = re.sub(r"\D", "", m[0])
+        if re.fullmatch(r"62\d{14,17}|(?:4\d|5[1-5]|35)\d{14}|6011\d{12}|9558\d{15}|3[47]\d{13}", digits):
+            doubled = (int(c) * (1 + i % 2) for i, c in enumerate(reversed(digits)))
+            if sum(n - 9 if n > 9 else n for n in doubled) % 10 == 0:
+                return m[0]
+    return None
+
+
+NUMBER_LABEL = re.compile(r"(?i)(?:logical|sector|block|offset|inode|lba|bytes?|size|seq|扇区|坏块|偏移|大小|容量|字节)\s*[:=：]?\s*$")
+
+
+def mobile_number(text: str) -> str | None:
+    for m in re.finditer(r"(?<![A-Za-z0-9_./=])(?<![A-Za-z0-9]-)(?:\+?86[ -]?)?(1(?:3\d|4[5-9]|5[0-35-9]|6[2567]|7[0-8]|8\d|9[0-35-9])([ -]?)\d{4}\2\d{4})"
+                         r"(?![A-Za-z0-9_]|[.:/-]\d|\s*(?:字节|毫秒|bytes?\b|[KMGT]?i?B\b|ms\b))", text):
+        # Memory sizes, round figures and disk positions are not phone numbers.
+        number = int(re.sub(r"\D", "", m[1]))
+        if number % 2**20 and number % 10**6 and not NUMBER_LABEL.search(text[max(0, m.start() - 16):m.start()]):
+            return m[0]
+    return None
+
+
+# \b treats Chinese characters as letters, so a key right after one would slip through.
+EDGE = r"(?<![A-Za-z0-9])"
+# A password-like value: letters and digits together, and not the name of a tool or algorithm.
+MIXED_VALUE = r"(?!1password|https?://|sha\d|md5|bcrypt|argon2|pbkdf2|base64|ed25519|x25519|rsa\d|aes\d?|oauth)(?=[^\s，。；]*\d)(?=[^\s，。；]*[A-Za-z])[A-Za-z0-9_!@#$%^&*.~+=/\\-]{6,}"
+# A quote mark in a configuration file, also when that file is itself quoted inside a string.
+QUOTE = r"""\\?["']"""
+NODE_ID = re.compile(r"(?i)(?<![a-z0-9_])(?:uuid|id)(?:" + QUOTE + r")?\s*[:=]\s*(?:" + QUOTE + r")?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+NODE_WORDS = re.compile(r"(?i)xtls-rprx|reality-?(?:opts|settings)|alter-?id|(?:type|protocol)(?:" + QUOTE + r")?\s*[:=]\s*(?:" + QUOTE + r")?(?:vless|vmess|tuic)\b")
+
+
+def node_login(text: str) -> str | None:
+    """A proxy node's user ID is its password. Elsewhere the same kind of ID only names a message or a chat."""
+    for m in NODE_ID.finditer(text):
+        if NODE_WORDS.search(text, max(0, m.start() - 400), m.end() + 400):
+            return m[0]
+    return None
+
 
 SECRET_RULES = (
     ("私钥块", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("GitHub Token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
-    ("API Key (sk-)", re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b")),
-    ("Slack Token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b")),
-    ("Bearer 凭据", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
-    ("密码或密钥赋值", re.compile(r"(?i)(?:\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|cookie)|(?:密码|口令|私钥|密钥|令牌))\s*[:=：]\s*['\"“‘`]?(?!none\b|null\b|无\b|<)[^\s'\"”’`#,，。;；]{6,}")),
+    ("GitHub Token", re.compile(EDGE + r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")),
+    ("API Key (sk-)", re.compile(EDGE + r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}")),
+    ("Slack Token", re.compile(EDGE + r"xox[abprs]-[A-Za-z0-9-]{10,}")),
+    ("云服务密钥", re.compile(EDGE + r"(?:(?:AKIA|ASIA)[0-9A-Z]{16}|LTAI[0-9A-Za-z]{12,}|AKID[0-9A-Za-z]{13,}|AIza[0-9A-Za-z_-]{30,}|GOCSPX-[0-9A-Za-z_-]{20,})")),
+    ("登录令牌", re.compile(EDGE + r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("机器人令牌", re.compile(EDGE + r"\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])")),
+    ("节点链接", re.compile(EDGE + r"(?i:(?:vless|trojan|tuic|hysteria2?|hy2|anytls|ss)://(?!x{4}|your|example)[^\s@/<>{}$*]{8,}@|(?:vmess|ssr?)://[A-Za-z0-9+/_-]{16,})")),
+    ("节点登录参数", Check(node_login)),
+    ("带密钥的链接", Check(secret_link)),
+    ("网址带密码", re.compile(EDGE + r"(?i:[a-z][a-z0-9+.-]*://[^\s/@:<>{}$*]*:(?!(?:pass(?:word|wd)?|pwd|密码|口令|x+|your[^@]*|example[^@]*)@)[^\s/@<>{}$*]{4,}@)")),
+    ("Bearer 凭据", re.compile(EDGE + r"(?i:Bearer)\s+[A-Za-z0-9._~+/=-]{16,}")),
+    ("密码或密钥赋值", re.compile(EDGE + r"(?i:(?:(?!nopasswd)[a-z0-9_-]*(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|cookie)|(?:密码|口令|私钥|密钥|令牌))\s*[:=：]\s*['\"“‘`]?(?!none\b|null\b|无\b|<)[^\s'\"”’`#,，。;；]{6,})")),
+    # In JSON the name is in quotes too. A value without digits there is mostly a label, such as {"password": "string"}.
+    ("配置里的密码或密钥", re.compile(EDGE + r"(?i:[a-z0-9_-]*(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|token|cookie))"
+                          + QUOTE + r"\s*[:=]\s*" + QUOTE + MIXED_VALUE)),
     ("中文口语密码/密钥", re.compile(
         r"(?i)(?:(?:\b(?:password|passwd|pwd)|(?:密码|口令|私钥|密钥|令牌))\s*(?:是|为|改为|改成|设为|设成)了?\s*[:=：]?\s*['\"“‘`]?"
         r"(?!空|无|默认|随机|明文|密文|敏感|隐私|必填|可选|什么|啥|多少|谁|哪|已|未|不|非|由|在|放|存|见|通过|自动|动态|一次|临时|统一|单独|独立|强|弱|复杂|简单|相同|不同|一致|新|旧|原|初始|出厂|正确|错误|未知|待定|保密|隐藏|脱敏|省略|占位|none\b|null\b|empty\b|default\b|unknown\b|hidden\b|masked\b|redacted\b|placeholder\b|example\b|1password\b|bitwarden\b|keepass\b|vaultwarden\b|lastpass\b|https?://|<)"
@@ -90,8 +181,17 @@ SECRET_RULES = (
         r"(?!none\b|null\b|empty\b|default\b|unknown\b|hidden\b|masked\b|redacted\b|placeholder\b|example\b|todo\b|tbd\b|true\b|false\b|reset\b|error\b|failed\b|denied\b|policy\b|manager\b|vault\b|1password\b|bitwarden\b|keepass\b|vaultwarden\b|lastpass\b|keychain\b|ssh\b|https?://|--|\*\*|---|<)"
         r"[A-Za-z0-9_!@#$%^&*.~+=/\\-]{4,})"
     )),
-    ("Token 赋值", re.compile(r"(?i)\b(?:access_|refresh_|auth_|oauth_)?token\s*[:=：]\s*['\"]?(?!none\b|null\b|<)[A-Za-z0-9._~+/=-]{10,}")),
+    # Looser wording counts only when the value mixes letters and digits.
+    ("口语密码", re.compile(
+        r"(?i)(?:密码|口令|密钥|令牌)[^\n，。；,;:：]{0,6}?(?:就是|还是|都是|也是|仍是|用的是?|用|叫|填|写成?|设置[成为]|换[成为]|变成)了?\s*[:：]?\s*['\"“‘`]?" + MIXED_VALUE
+        + "|" + EDGE + MIXED_VALUE + r"\s*['\"”’`]?\s*(?:就?是|作为|当作?)[^\n，。；,;:：]{0,6}(?:密码|口令)(?![管策库学规验])"
+        + "|" + EDGE + r"(?:(?:password|passwd|passcode|passphrase|pwd|(?:api|access|secret)[ _-]?key|token)(?:[ \t]+(?:for|of|on|to)[ \t][^\n.,;:]{1,40}?)?[ \t]+(?:is|was)(?:[ \t]+(?:now|still))?"
+        r"|(?:chang|set|reset|updat|switch)[a-z]*[ \t][^\n.,;:]{0,30}?(?:password|passcode|passphrase)(?:[ \t][^\n.,;:]{1,40}?)?[ \t]+to)[ \t]*:?[ \t]*['\"“‘`]?"
+        r"(?!\d+\+?[ -]?(?:char|digit|letter|bit|byte|hex|word|day|hour|min|month|step)|v?\d+\.\d|\d+-[a-z]+-\d+(?![a-z0-9]))" + MIXED_VALUE)),
+    ("Token 赋值", re.compile(EDGE + r"(?i:[a-z0-9_-]*token\s*[:=：]\s*['\"]?(?!none\b|null\b|<)[A-Za-z0-9._~+/=-]{10,})")),
     ("疑似证件号", re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)")),
+    ("银行卡号", Check(bank_card)),
+    ("手机号", Check(mobile_number)),
 )
 LEGACY_PATH_RE = re.compile(r"(?:/workspace/|<AI根目录>)")
 CARD_ID_PATTERN = r"[a-z0-9]+-\d{8}-[a-z0-9][a-z0-9-]*"
@@ -140,6 +240,50 @@ def settings():
     die("本机设置不可读，先修复配置，勿绕过记录范围。", 2)
 
 
+def knowledge_folder() -> tuple[Path | None, str]:
+    """The knowledge folder, or the sentence that explains why this device has none."""
+    import kb_sync
+    cfg = settings()
+    root = kb_sync.knowledge_root(ROOT, cfg.get("kb_root", "knowledge"))
+    if root.is_dir():
+        return root, ""
+    if LOCAL_CFG.exists() and cfg.get("knowledge", "off") == "off":
+        return None, "本库没开知识库，只有任务卡。"
+    return None, "本机没有知识库（knowledge/ 不在这台设备上）。本人的偏好、经历和设备资料这里查不到，不等于没有记录。先把知识库同步过来。"
+
+
+def knowledge_in_git() -> Path | None:
+    """The knowledge folder, if the user chose to keep it in this repository. It may be missing on this device."""
+    import kb_sync
+    rules = ROOT / ".gitignore"
+    if not in_git_repo() or not rules.is_file() or KB_GIT[0] not in rules.read_text(encoding="utf-8").splitlines():
+        return None
+    root = kb_sync.knowledge_root(ROOT, settings().get("kb_root", "knowledge"))
+    if not root.is_relative_to(ROOT):
+        return None
+    return root if run_git("check-ignore", "-q", "--no-index", "--", rel_str(root) + "/AGENTS.md").returncode == 1 else None
+
+
+def rebuild_catalog() -> list[Path]:
+    """Refresh the contents page of a knowledge folder that travels with the repository."""
+    import kb_lint, kb_sync
+    root = knowledge_in_git()
+    if not root or not (page := kb_sync.catalog_page(root)):
+        return []
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            kb_lint.audit(root, write=True)
+    except (OSError, ValueError):
+        return []
+    return [] if keep_local(page) else [page]
+
+
+def setup_hint() -> str:
+    if LOCAL_CFG.exists():
+        return ""
+    return "这台设备还没初始化，写卡要自己带 --as 署名。先按 SETUP.md 运行一次 tools/setup.py。"
+
+
 def one_line(value, label):
     if not value or not value.strip() or len(value.splitlines()) != 1 or any(c in value for c in "\r\n⟦⟧"):
         die(label + "须为单行非空文字，不能含控制标记。", 2)
@@ -147,7 +291,11 @@ def one_line(value, label):
 
 
 def default_actor(given: str | None) -> str:
-    actor = given or os.environ.get("TM_ACTOR") or settings().get("default_actor")
+    actor = given or os.environ.get("TM_ACTOR")
+    if not actor and settings().get("mode") == "roles":
+        # A default name would record one assistant's work as another's.
+        die("这个库由几个助手分工，要写明是谁写的。在命令里加 --as 你的署名；没有固定岗位就写工具名，例如 --as Codex。", 2)
+    actor = actor or settings().get("default_actor")
     if actor:
         return one_line(actor, "署名")
     die("请用 --as <名字> 署名，或先运行 python3 tools/setup.py 设置默认署名。")
@@ -181,12 +329,58 @@ def scan_secrets(text: str) -> list[str]:
     return [label for label, pat in SECRET_RULES if pat.search(text)]
 
 
+def excluded(text: str) -> bool:
+    return any(x and x.casefold() in text.casefold() for x in settings().get("exclude", []))
+
+
 def refuse_secrets(text: str, where: str = "内容") -> None:
-    if any(x and x.casefold() in text.casefold() for x in settings().get("exclude", [])):
+    if excluded(text):
         die("命中本机禁记范围，未写入。", 2)
     hits = scan_secrets(text)
     if hits:
-        die(f"{where}命中疑似敏感信息（{'、'.join(hits)}），已拒绝写入。请移除凭据或证件号后重试。", 2)
+        die(f"{where}命中疑似敏感信息（{'、'.join(hits)}），已拒绝写入。请去掉具体内容，只写存放位置或用途后重试。", 2)
+
+
+def refuse_card(text: str, old: str, where: str) -> None:
+    """Check only what this change adds, so an old card stays writable after the rules get stricter."""
+    known = set(old.splitlines())
+    refuse_secrets("\n".join(line for line in text.splitlines() if line not in known), where)
+
+
+PRIVATE_MENTION = re.compile(r"`</?\s*private\s*>`", re.I)
+PRIVATE_LOOKALIKE = re.compile(r"(?:<|&lt;|＜)(/?)\s*private\s*(?:>|&gt;|＞)", re.I)
+
+
+def public_text(text: str, where: str = "内容") -> str:
+    """Drop <private> passages before anything is stored. `<private>` in backticks only mentions the tag."""
+    mentions = []
+
+    def hold(m):
+        mentions.append(m[0])
+        return f"\0{len(mentions) - 1}\0"
+
+    marked = PRIVATE_LOOKALIKE.sub(r"<\1private>", PRIVATE_MENTION.sub(hold, text.replace("\0", "")))
+    if "private>" not in marked.lower():
+        return text
+    try:
+        kept, all_private = kb_safety.strip_private(marked)
+    except kb_safety.PrivateTagError:
+        die(f"{where}里的 <private> 标签没有成对，未写入。", 2)
+    if all_private:
+        die(f"{where}全部在 <private> 里，按约定不记录，未写入。", 2)
+    if kept != marked:
+        print(f"已略去{where}里 <private> 标出的部分。")
+    return re.sub(r"\0(\d+)\0", lambda m: mentions[int(m[1])], re.sub(r"[ \t]{2,}", " ", kept)).strip()
+
+
+def held_back(text: str) -> str:
+    """Why a file must stay out of Git. Empty when it may be committed."""
+    if hits := scan_secrets(text):
+        return "含疑似敏感信息（" + "、".join(hits) + "）"
+    if excluded(text):
+        return "含本机禁记内容"
+    prose = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1[`~]*[ \t]*$|`[^`\n]+`", "", text)
+    return "含 <private> 内容" if PRIVATE_LOOKALIKE.search(prose) else ""
 
 
 def has_mojibake(text: str) -> bool:
@@ -198,39 +392,55 @@ def refuse_mojibake(text: str, where: str = "输入") -> None:
         die(f"{where}疑似包含编码损坏字符（如 ????，常见于 PowerShell 5.1 管道）。请改用 --file <UTF-8文件> 或直接传参。", 2)
 
 
-@contextlib.contextmanager
-def repo_lock(lock_file=LOCK_FILE):
-    ROOT.mkdir(parents=True, exist_ok=True)
-    timeout_s = float(os.environ.get("TM_LOCK_TIMEOUT", "15"))
-    with open(lock_file, "a+", encoding="utf-8") as f:
+class Busy(Exception):
+    """A lock stayed taken for longer than the caller was willing to queue."""
+
+
+def grab(f, block: bool) -> bool:
+    """Lock an open file. False when somebody else holds it."""
+    try:
         if fcntl:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))
         else:
-            retry_errnos = {errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLK", 36), 13, 33, 36}
-            deadline = time.monotonic() + max(0.1, timeout_s)
-            while True:
-                try:
-                    os.lseek(f.fileno(), 0, os.SEEK_SET)
-                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError as exc:
-                    if exc.errno not in retry_errnos:
-                        die(f"无法获取 Windows 仓库锁（errno={exc.errno}）：{exc}", 4)
-                    if time.monotonic() >= deadline:
-                        die(f"等待仓库锁超时（>{timeout_s:.1f}s），请确认无其他进程卡住后重试。", 4)
-                    time.sleep(0.05)
-            try:
-                yield
-            finally:
-                try:
+            os.lseek(f.fileno(), 0, os.SEEK_SET)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        if exc.errno in {errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLK", 36), 13, 33, 36}:
+            return False
+        die(f"无法获取仓库锁（errno={exc.errno}）：{exc}", 4)
+    return True
+
+
+@contextlib.contextmanager
+def file_lock(path: Path, wait: float | None):
+    """Hold a lock file. `wait` is how many seconds to queue for it, None means as long as it takes."""
+    ROOT.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    with open(path, "a+", encoding="utf-8") as f:
+        while not grab(f, block=wait is None):
+            if wait is not None and time.monotonic() - started >= wait:
+                raise Busy
+            time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if fcntl:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            else:
+                with contextlib.suppress(OSError):
                     os.lseek(f.fileno(), 0, os.SEEK_SET)
                     msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
+
+
+@contextlib.contextmanager
+def repo_lock(lock_file=LOCK_FILE):
+    """One writer at a time. Windows stops queueing after a while, other systems wait for their turn."""
+    wait = None if fcntl else max(0.1, float(os.environ.get("TM_LOCK_TIMEOUT", "15")))
+    try:
+        with file_lock(lock_file, wait):
+            yield
+    except Busy:
+        die(f"等待仓库锁超时（>{wait:.1f}s），请确认无其他进程卡住后重试。", 4)
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -253,11 +463,9 @@ def atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def run_git(*args: str, net: bool = False, noop_editor: bool = False) -> subprocess.CompletedProcess:
+def run_git(*args: str, net: bool = False) -> subprocess.CompletedProcess:
     env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    if noop_editor:
-        env["GIT_EDITOR"] = f'"{sys.executable.replace(chr(92), "/")}" -c "import sys"'
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")  # Looking at the state must not get in a writer's way.
     return subprocess.run(
         ["git", "-C", str(ROOT), "-c", "core.quotepath=false", *args],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -275,6 +483,12 @@ def clean_git_err(r: subprocess.CompletedProcess) -> str:
 
 def rel_str(p: Path) -> str:
     return p.resolve().relative_to(ROOT).as_posix()
+
+
+def shown_path(p: Path) -> str:
+    """For people to open: short inside the library, absolute for a knowledge folder kept elsewhere."""
+    p = p.resolve()
+    return (p.relative_to(ROOT) if p.is_relative_to(ROOT) else p).as_posix()
 
 
 def load_pending_rels() -> list[str]:
@@ -302,27 +516,56 @@ def save_pending_rels(rels: list[str]) -> None:
         pass
 
 
-def git_auto_push() -> None:
-    if os.environ.get("TM_NO_GIT") == "1" or not in_git_repo():
-        return
-    branch = run_git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+_unsent = ""  # The last commit of this run that still has to be pushed.
+
+
+def push_committed() -> None:
+    """Push what this command committed. Runs once the writers' lock is free, so a slow network keeps nobody waiting."""
+    global _unsent
+    commit, _unsent = _unsent, ""
+    branch = run_git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip() if commit else ""
     if not branch or run_git("remote", "get-url", "origin").returncode != 0:
         return
+    with contextlib.suppress(OSError):
+        sys.stdout.flush()  # The card is saved. Say so now, in case the push is cut short.
+    later = "可稍后运行 python3 tools/tm.py sync"
+
+    def push():
+        return run_git("push", "origin", f"HEAD:refs/heads/{branch}", net=True)
+
     try:
-        p_r = run_git("push", "origin", f"HEAD:refs/heads/{branch}", net=True)
+        with file_lock(PUSH_LOCK, PUSH_WAIT):
+            # Whoever pushed while this one was queueing has usually taken the commit along.
+            if run_git("merge-base", "--is-ancestor", commit, f"refs/remotes/origin/{branch}").returncode == 0:
+                return
+            p_r = push()
+            if p_r.returncode != 0 and re.search(r"fetch first|non-fast-forward", p_r.stderr or ""):
+                # 另一台设备先推了：接上它的内容再推，不用等人来同步。
+                with file_lock(LOCK_FILE, PUSH_WAIT):
+                    if err := catch_up("origin", branch):
+                        print(f"已记在本机，还没同步完：{err}。")
+                        return
+                    git_commit_paths("sync rebuild after merge", [*rebuild_indexes(), *sync_entry_mirrors(), *rebuild_catalog()])
+                p_r = push()
+    except Busy:
+        print(f"已记在本机，还没同步（别处正在写卡或推送；{later}）。")
+        return
     except subprocess.TimeoutExpired:
-        print("已记在本机，还没同步（推送超时；可稍后运行 python3 tools/tm.py sync）。")
+        print(f"已记在本机，还没同步（推送超时；{later}）。")
         return
     if p_r.returncode != 0:
-        print(f"已记在本机，还没同步（{clean_git_err(p_r) or '推送失败'}；可稍后运行 python3 tools/tm.py sync）。")
+        print(f"已记在本机，还没同步（{clean_git_err(p_r) or '推送失败'}；{later}）。")
 
 
 def git_commit_paths(msg: str, paths: list[Path], auto_push: bool = False) -> None:
+    """Commit these files. With auto_push the command pushes them when it is done, see push_committed()."""
+    global _unsent
     if os.environ.get("TM_NO_GIT") == "1" or not in_git_repo():
         return
     pending = load_pending_rels()
     rels = sorted(set(pending) | {rel_str(p) for p in paths})
-    rels = [r for r in rels if (ROOT / r).exists() or run_git("ls-files", "--error-unmatch", "--", r).returncode == 0]
+    tracked = set(run_git("ls-files", "-z", "--", *rels).stdout.split("\0")) if rels else set()
+    rels = [r for r in rels if (ROOT / r).exists() or r in tracked or any(t.startswith(r + "/") for t in tracked)]
     if not rels:
         save_pending_rels([])
         return
@@ -338,9 +581,10 @@ def git_commit_paths(msg: str, paths: list[Path], auto_push: bool = False) -> No
             3,
         )
 
-    add_r = run_git("add", "-A", "--", *rels)
-    if add_r.returncode != 0:
-        fail_commit("git add", add_r)
+    # A registered output may sit in an ignored folder. `add -A` refuses such a path, `add -u` does not.
+    for option, some in (("-u", [r for r in rels if r in tracked]), ("-A", [r for r in rels if r not in tracked])):
+        if some and (add_r := run_git("add", option, "--", *some)).returncode != 0:
+            fail_commit("git add", add_r)
     # 禁用重命名折叠，确保归档移动时旧路径删除与新路径加入同一次提交
     staged = [x for x in run_git("diff", "--cached", "--no-renames", "--name-only", "-z", "--", *rels).stdout.split("\0") if x]
     if not staged:
@@ -353,7 +597,7 @@ def git_commit_paths(msg: str, paths: list[Path], auto_push: bool = False) -> No
         print(f"已自动补交上次未提交的文件（共 {len(staged)} 个）。")
     save_pending_rels([])
     if auto_push:
-        git_auto_push()
+        _unsent = run_git("rev-parse", "HEAD").stdout.strip()
 
 
 def sanitize_section_body(content: str) -> str:
@@ -426,7 +670,7 @@ def dump_card(head: dict[str, str], title_line: str, sections: dict[str, str]) -
     lines = ["---"] + [f"{k}: {head[k]}" for k in keys if k in head and (k != "tags" or head[k])] + [
         "---", title_line or f"# {head.get('title', head.get('id', ''))}", "",
     ]
-    for sec in [s for s in ALL_SECTIONS if s in sections] + [s for s in sections if s not in ALL_SECTIONS]:
+    for sec in [s for s in SECTION_ORDER if s in sections] + [s for s in sections if s not in SECTION_ORDER]:
         lines.append(f"## {sec}")
         if sections[sec].strip():
             lines.append(sections[sec].strip())
@@ -447,11 +691,24 @@ def inbox_notes(tid: str) -> list[Path]:
     return sorted(p for p in d.iterdir() if p.is_file() and p.suffix == ".md") if d.is_dir() else []
 
 
+def steady(read):
+    """Closing a card moves its file. When that happens halfway through a read, start over."""
+    for left in (3, 2, 1, 0):
+        try:
+            return read()
+        except FileNotFoundError as exc:
+            if not left:
+                die(f"卡片不可读，拒绝漏项：{exc.filename}", 2)
+
+
 def card_locations(*, safe_only=False):
     """Index both filenames and declared IDs, including legacy layouts."""
+    return steady(lambda: _card_locations(safe_only))
+
+
+def _card_locations(safe_only):
     found = {}
-    paths = [p for d in domain_dirs() for p in active_paths(d)] + archived_paths()
-    for path in paths:
+    for path in open_paths() + archived_paths():
         if path.name == "INDEX.md" or (safe_only and not raw_ref.safe_descendant(ROOT, path)):
             continue
         keys = {path.stem}
@@ -472,7 +729,7 @@ def conflicts(locations):
             for key, paths in locations.items() if len(paths) > 1}
 
 
-def locate_card(tid: str, include_archive: bool = True, *, safe_only=False) -> Path | None:
+def locate_card(tid: str, *, safe_only=False) -> Path | None:
     domain_of(tid)
     locations = card_locations(safe_only=safe_only)
     if problem := conflicts(locations).get(tid):
@@ -480,8 +737,7 @@ def locate_card(tid: str, include_archive: bool = True, *, safe_only=False) -> P
     for path in locations.get(tid, []):
         if path.stem != tid:
             die(f"任务编号与文件名不符：{rel_str(path)}", 2)
-        if include_archive or not is_archived_path(path):
-            return path
+        return path
     return None
 
 
@@ -498,10 +754,22 @@ def active_paths(d):
     return sorted([*d.glob("*.md"), *(d/"active").glob("*.md")])
 
 
+def open_paths():
+    return [p for d in domain_dirs() for p in active_paths(d)]
+
+
+def card_texts(paths) -> list[tuple[Path, str]]:
+    return steady(lambda: [(p, p.read_text(encoding="utf-8", errors="replace")) for p in paths() if p.name != "INDEX.md"])
+
+
 def load_card(tid: str, include_archive: bool = True, *, safe_only=False) -> tuple[Path, dict[str, str], str, dict[str, str]]:
-    p = locate_card(tid, include_archive=include_archive, safe_only=safe_only)
+    if not CARD_ID_RE.match(tid) and (full := sorted(key for key in card_locations(safe_only=safe_only) if key.endswith("-" + tid))):
+        die(f"卡号要写完整，是不是 {'、'.join(full[:3])}？")
+    p = locate_card(tid, safe_only=safe_only)
     if not p:
         die(f"找不到任务卡：{tid}（预期路径 {active_card_path(tid)}）")
+    if not include_archive and is_archived_path(p):
+        die(f"这张卡已归档：{rel_str(p)}。补一条记录用 write {tid} log，有新的事要做就开新卡并加 --related {tid}。", 2)
     try:
         head, title_line, sections = parse_card(p.read_text(encoding="utf-8"), rel_str(p))
     except ValueError as e:
@@ -524,17 +792,19 @@ def _read_cards(paths: Iterable[Path]) -> list[tuple[Path, dict[str, str], str, 
             continue
         try:
             out.append((p, *parse_card(p.read_text(encoding="utf-8"), p.name)))
+        except FileNotFoundError:
+            raise
         except (ValueError, OSError) as exc:
             die(f"卡片不可读，拒绝漏项：{p.name}：{exc}", 2)
     return out
 
 
 def all_active_cards() -> list[tuple[Path, dict[str, str], str, dict[str, str]]]:
-    return _read_cards([p for d in domain_dirs() for p in active_paths(d)])
+    return steady(lambda: _read_cards(open_paths()))
 
 
 def all_archived_cards() -> list[tuple[Path, dict[str, str], str, dict[str, str]]]:
-    return _read_cards(archived_paths())
+    return steady(lambda: _read_cards(archived_paths()))
 
 
 def iter_all_cards(include_archive: bool = True) -> list[dict]:
@@ -569,8 +839,33 @@ def cap_lines(items: list[str], cap: int, hint: str) -> list[str]:
     return items if len(items) <= cap else [*items[:cap], f"- ……另有 {len(items) - cap} 项（{hint}）"]
 
 
+def clip(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def current_lines(cards) -> list[str]:
+    """What is going on right now, short enough to read at the start of every conversation."""
+    groups = {"主线": [], "正在做": [], "等回复": [], "搁置": []}
+    names = {"active": "正在做", "handoff": "正在做", "waiting": "等回复", "parked": "搁置"}
+    for p, h, _, secs in sorted(cards, key=lambda row: (parse_ts_key(row[1].get("updated", "")), row[0].name), reverse=True):
+        if (name := names.get(st := status_of(h))) is None:
+            continue
+        label = STATUS_LABELS[st] + "｜" if st == "handoff" else ""
+        if st != "parked" and "主线" in re.split(r"[,，\s]+", h.get("tags", "")):
+            name, label = "主线", STATUS_LABELS[st] + "｜"
+        step = "" if st == "parked" else f"下一步：{clip(visible_step(h, secs), 50)}｜"
+        groups[name].append(f"- {clip(h.get('title', ''), 40)}｜{label}{step}`{h.get('id', p.stem)}`｜{h.get('updated', '')[:10]}")
+    lines = []
+    for name, rows in groups.items():
+        if rows:
+            hint = "用 find --parked 看" if name == "搁置" else "看 INDEX.md"
+            lines += [f"## {name}" + ("" if name == "主线" else f"（{len(rows)}）"), *cap_lines(rows, 10, hint), ""]
+    return lines
+
+
 def rebuild_indexes() -> list[Path]:
-    """重建根 INDEX.md（恒定长度路由表）、各领域 INDEX.md 与归档总索引 tasks/ARCHIVE.md。"""
+    """重建根 INDEX.md（恒定长度路由表）、各领域 INDEX.md、归档总索引和 tasks/CURRENT.md。"""
     TASKS_DIR.mkdir(parents=True, exist_ok=True)
     today = dt.datetime.now(TZ).date()
     active_cards, archived_cards = all_active_cards(), all_archived_cards()
@@ -702,6 +997,17 @@ def rebuild_indexes() -> list[Path]:
     if not INDEX_FILE.exists() or INDEX_FILE.read_text(encoding="utf-8") != g_text:
         atomic_write(INDEX_FILE, g_text)
     touched.append(INDEX_FILE)
+
+    now = current_lines(active_cards)
+    c_text = "\n".join(["# 当前进展（脚本自动生成，勿手改）", "",
+                        "按更新时间排，每类最多 10 项。这里只是记录，不代表现在授权执行。动手前先运行 `python3 tools/tm.py brief 卡号`。", "",
+                        *now]).rstrip() + "\n"
+    if now and (not CURRENT_FILE.exists() or CURRENT_FILE.read_text(encoding="utf-8") != c_text):
+        atomic_write(CURRENT_FILE, c_text)
+    if now or CURRENT_FILE.exists():
+        touched.append(CURRENT_FILE)
+    if not now:
+        CURRENT_FILE.unlink(missing_ok=True)
     return touched
 
 
@@ -745,15 +1051,106 @@ def read_input_text(tokens: list[str] | None, file_path: str | None) -> str:
         fp = Path(file_path)
         if not fp.exists():
             die(f"找不到输入文件：{file_path}")
-        return fp.read_text(encoding="utf-8-sig").strip()
-    return " ".join(tokens).strip() if tokens else sys.stdin.read().strip()
+        return public_text(fp.read_text(encoding="utf-8-sig").strip(), "正文")
+    return public_text(" ".join(tokens).strip() if tokens else sys.stdin.read().strip(), "正文")
 
 
-def require_owner(head: dict[str, str], who: str, tid: str, action: str, force: bool = False) -> None:
+def require_owner(head: dict[str, str], who: str, tid: str, action: str, force: bool = False, authorized: str | None = None) -> str:
+    """Refuse someone else's card. With the user's say-so, return the line that has to be logged on it."""
     owner = (head.get("owner") or "").strip()
     if force or not owner or who == owner or (owner == "@shared" and settings().get("mode") == "shared"):
-        return
-    die(f"归属校验拦截：{tid} 的负责人是「{owner}」，「{who}」无权直接执行 {action}。请改用 `tm.py note {tid} --as {who}` 留言。明确授权代更时用 write {tid} summary --authorized 授权出处 --expect-version 版本，原话可用 decisions --kind 原话 --source 出处配合版本。", 2)
+        return ""
+    if authorized is not None:
+        return f"\n- {now_str()} {who}：授权代更 {action} · {one_line(authorized, '授权来源')}"
+    die(f"归属校验拦截：{tid} 的负责人是「{owner}」，「{who}」不能直接{action}。本人这次明确要求做的，在同一条命令里加 --authorized \"本人原话或出处\"（改摘要、决定、注意事项还要 --expect-version 版本）。只是建议，就用 `tm.py note {tid} --as {who}` 留言。", 2)
+
+
+def card_docs(head: dict[str, str]) -> dict[str, str]:
+    """Read the card's `docs` field: research=path; plan=path."""
+    pairs = (x.split("=", 1) for x in head.get("docs", "").split(";") if "=" in x)
+    return {k.strip(): v.strip() for k, v in pairs if k.strip() in DOC_KINDS}
+
+
+def doc_path(raw: str) -> Path | None:
+    """Resolve a document path. None when it leaves the workspace or points into internal folders."""
+    fp = (ROOT / raw).resolve()
+    if not fp.is_relative_to(ROOT) or fp.is_relative_to(TASKS_DIR) or ".git" in fp.relative_to(ROOT).parts:
+        return None
+    return fp
+
+
+def doc_text(raw: str) -> str:
+    fp = doc_path(raw)
+    try:
+        return fp.read_text(encoding="utf-8", errors="replace") if fp and fp.is_file() else ""
+    except OSError:
+        return ""
+
+
+def output_rows(sections: dict[str, str]) -> dict[str, list[str]]:
+    """Finished files on the card: path -> [note, where it is, when and by whom]."""
+    rows = {}
+    for line in sections.get("成品", "").splitlines():
+        cells = [cell.strip() for cell in line.strip()[2:].split("｜")]
+        if line.strip().startswith("- ") and len(cells) == 4:
+            rows[cells[0]] = cells[1:]
+    return rows
+
+
+def output_missing(raw: str, state: str) -> bool:
+    return state.endswith((SYNCED, "仅在 " + DEVICE)) and not (ROOT / raw).exists()
+
+
+def output_lines(sections: dict[str, str]) -> list[str]:
+    return [f"  - {raw}｜{note}｜{state}" + ("（本机没有这份文件）" if output_missing(raw, state) else "")
+            for raw, (note, state, _) in output_rows(sections).items()]
+
+
+def card_files(head: dict[str, str], sections: dict[str, str]) -> list[str]:
+    """Files that travel with the card."""
+    return [*card_docs(head).values(), *(raw for raw, (_, state, _) in output_rows(sections).items() if state == SYNCED)]
+
+
+def keep_local(fp: Path) -> str:
+    """Why a file stays out of Git. Empty when it may go in."""
+    try:
+        if fp.stat().st_size > DOC_LIMIT:
+            return f"超过 {DOC_LIMIT // 1024} KB"
+        text = fp.read_bytes().decode("utf-8")
+    except OSError:
+        return "读不出来"
+    except ValueError:
+        return "不是文字文件"
+    return held_back(text)
+
+
+def stays_here(raw: str, fp: Path) -> str:
+    """Why a file listed on a card does not travel with it. Empty when it does."""
+    reason = "不在工作库里" if Path(raw).is_absolute() else keep_local(fp) if fp.is_file() else "是文件夹"
+    if not reason and not in_git_repo():
+        return "工作库没有用 Git"
+    # Only the bots' own output folder is opened up. Anything else the user ignores stays ignored.
+    if not reason and not re.match(r"bots/(?!.*(?:^|/)\.)", raw) and not trackable_docs([fp]):
+        return "被 .gitignore 排除"
+    return reason
+
+
+def doc_date(fp: Path) -> str:
+    """When a document last changed. A fresh clone stamps every file with today, so Git's date counts for an unchanged file."""
+    stamp = fp.stat().st_mtime
+    if in_git_repo() and run_git("diff", "--quiet", "HEAD", "--", rel_str(fp)).returncode == 0:
+        committed = run_git("log", "-1", "--format=%ct", "--", rel_str(fp)).stdout.strip()
+        stamp = min(stamp, int(committed)) if committed else stamp
+    return f"{dt.datetime.fromtimestamp(stamp, TZ):%Y-%m-%d %H:%M}"
+
+
+def doc_lines(head: dict[str, str]) -> list[str]:
+    lines = []
+    for kind, raw in card_docs(head).items():
+        fp = doc_path(raw)
+        state = f"更新 {doc_date(fp)}" if fp and fp.is_file() else "本机找不到这份文件"
+        lines.append(f"  - {DOC_KINDS[kind]}：{raw}（{state}）")
+    return lines
 
 
 # ---------- Commands ----------
@@ -824,12 +1221,17 @@ def cmd_new(a: argparse.Namespace) -> None:
     with repo_lock():
         if head.get("related"):
             load_card(head["related"])
-        if locate_card(tid, include_archive=True):
+        if locate_card(tid):
             die(f"任务卡已存在：{tid}")
         atomic_write(p, text)
+        version = revision(p)
         git_commit_paths(f"new {tid} by {actor}", [p, *rebuild_indexes()], auto_push=not getattr(a, "_no_push", False))
     print(f"已开{'轻卡' if a.light else '标准卡'}：{tid}（{rel_str(p)}）")
     print(f"负责人：{owner}｜状态：{STATUS_LABELS[head['status']]}")
+    if initial != "parked" and nxt.lower() in VAGUE_NEXT and not category:
+        print("还没写下一步。有要办的事，用 write 更新摘要时加 --next 写明。只是以后都要照做的规矩或偏好、没有要办的事，就搁置：\n"
+              f"  python3 tools/tm.py close {tid} --as {shlex.quote(actor)} --expect-version {version} --status parked --next none")
+    check_sources(a.source)
     if settings().get("mode")=="shared" and owner!="@shared":
         print("已指定固定负责人。多对话共用卡通常省略 --owner。")
 
@@ -857,11 +1259,21 @@ def active_decisions(text):
         if not row: continue
         m=re.match(r"^- \[(\d+)\] ",row)
         key=m[1] if m else row
-        old=re.search(r" ⟦替代:(\d+)⟧$",row.rstrip())
-        if old:
-            active.pop(old[1],None)
+        old=re.search(r"(?: ⟦替代:\d+⟧)+$",row.rstrip())
+        for gone in re.findall(r"\d+",old[0]) if old else ():
+            active.pop(gone,None)
         active[key]=row.strip()
     return active
+
+def left_out(old, new):
+    """Sentences of the old summary that the new one says nothing about."""
+    def words(text):
+        runs = re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+", text.lower())
+        return {part for run in runs for part in ([run] if run < "\u3400" else [run[i:i + 2] for i in range(max(1, len(run) - 1))])}
+    have = words(new)
+    parts = (part.strip(" -*") for part in re.split(r"(?<=[。；;])|(?<=\. )|\n", old))
+    return [part for part in parts if len(part) > 7 and len(words(part) & have) * 2 < len(words(part))]
+
 
 def status_of(head):
     return STATUS_ALIASES.get(head.get("status", "active").lower(), "active")
@@ -877,14 +1289,33 @@ def change_status(head, target):
     head["status"] = target
 
 
+ASK_SCOPE = "确实只改这一处，就更新摘要和下一步。要停整件事，用 --status parked 搁置。从原话看不出来，再问用户。"
+
+
 def decision_digest(sections):
     return hashlib.sha256(sections.get("用户决定", "").strip().encode()).hexdigest()
 
 
+def changed_decisions(head, sections):
+    """上次核对以后新增、像是叫停的决定：[(编号, "pause" 或 "ask")]。"""
+    rows = re.split(r"(?m)(?=^- \[\d+\] )", sections.get("用户决定", ""))
+    if done := head.get("reviewed_decisions"):
+        for i in range(len(rows), 0, -1):
+            if hashlib.sha256("".join(rows[:i]).strip().encode()).hexdigest() == done:
+                rows = rows[i:]
+                break
+    found = []
+    for row in rows:
+        number = re.match(r"- \[(\d+)\] ", row)
+        words = re.sub(r"\A- \[\d+\] [^\n]*?【(?:原话|转述) · [^\n]*?】", "", row)
+        kind = "pause" if "⟦替代:" in row else decision_effect(words, head.get("next", ""), head.get("title", ""))
+        if kind:
+            found.append((number[1] if number else "-", kind))
+    return found
+
+
 def needs_review(head, sections):
-    text = sections.get("用户决定", "")
-    return head.get("pending_review") == "yes" or bool(re.search(r"⟦替代:|撤回|撤销|作废|取消原|不再|撤消|暂停|暂缓|停下|先停|叫停|停止|不要继续|先别|等我通知|\bon hold\b|\bpause\b|\bstop\b|supersed|revok", text, re.I)
-                and head.get("reviewed_decisions") != decision_digest(sections))
+    return head.get("pending_review") == "yes" or any(kind == "pause" for _, kind in changed_decisions(head, sections))
 
 
 def monthly_view(sections, today):
@@ -926,6 +1357,8 @@ def linked_open_cards(tid):
 
 
 def cmd_brief(a: argparse.Namespace) -> None:
+    if hint := setup_hint():
+        print("提示：" + hint, file=sys.stderr)
     with repo_lock():
         show_brief(a)
 
@@ -957,6 +1390,12 @@ def show_brief(a):
         print("下一步：" + visible_step(head, sections))
     if review:
         print("决定变更尚未核对，旧摘要可能冲突。请用 --full 查证。")
+    elif not finished and status_of(head) != "parked" and (asks := changed_decisions(head, sections)):
+        print(f"提醒：决定 {'、'.join(f'[{n}]' for n, _ in asks)} 提到停止或改变一部分，还没核对进摘要。{ASK_SCOPE}")
+    if docs := doc_lines(head):
+        print("文档（需要过程和依据时再读）：\n" + "\n".join(docs))
+    if outputs := output_lines(sections):
+        print("成品：\n" + "\n".join(outputs))
     for key,label in (("related","关联"),("when","重看条件"),("source","原始来源"),("category","类别"),("mentions","提及"),("form","形式")):
         if head.get(key):
             print(label+"："+head[key])
@@ -996,7 +1435,7 @@ def show_brief(a):
             print("\n【限制历史，含已失效项】\n"+sections["注意事项"])
     if a.full:
         for key, val in sections.items():
-            if key not in ALL_SECTIONS and key != "结案结果":
+            if key not in SECTION_ORDER and key != "结案结果":
                 print(f"【{key} · 历史资料】\n{val}")
     logs = [l for l in sections.get("日志", "").splitlines() if l.strip()]
     if status_of(head)=="parked" and not a.full and not a.log:
@@ -1013,6 +1452,224 @@ def show_brief(a):
         if a.full or a.log>0:
             print("\n".join(logs if a.full else logs[-a.log:]))
 
+def cmd_doc(a: argparse.Namespace) -> None:
+    kind = DOC_ALIASES.get((a.kind or "").strip().lower())
+    if a.kind and not kind:
+        die(f"文档只分四类：{DOC_CHOICES}（research / plan / fix / notes）。拿不准就放记录。", 2)
+    if a.file and not kind:
+        die("指定文件时请同时写明类别。", 2)
+    with repo_lock():
+        p, head, title_line, sections = load_card(a.id, include_archive=True)
+        docs = card_docs(head)
+        if not kind:
+            print("\n".join(doc_lines(head)) or "这张卡还没有文档。")
+            return
+        label, old = DOC_KINDS[kind], docs.get(kind)
+        target = doc_path(a.file) if a.file else None
+        if a.file and (not target or target.is_dir() or target.suffix.lower() != ".md" or re.search(r"[;=\r\n]", a.file)):
+            die("文档须是工作库内的 .md 文件，不能放在 tasks/ 里，路径不能含 ; 或 =。", 2)
+        if old and (found := doc_path(old)) and found.is_file():
+            if target and target != found:
+                die(f"这张卡已有{label}文档：{old}。请把内容合并进去，不要另开一份。", 2)
+            print(f"已有{label}文档，直接更新这一份：{old}")
+            if not stays_here(old, found):
+                run_git("add", "-f", "--", old)
+            git_commit_paths(f"doc {a.id} {kind}", clean_docs(head, sections), auto_push=True)
+            return
+        if old and not target:
+            die(f"登记的{label}文档在本机找不到：{old}。先确认是否移动或未同步，找到后用 --file 重新指定。", 2)
+        if is_archived_path(p):
+            die("已归档的卡不能新增文档。", 2)
+        who = default_actor(a.who)
+        sections["日志"] = (sections.get("日志", "") + require_owner(head, who, a.id, "新增文档", authorized=a.authorized)).strip()
+        target = target or doc_path(f"docs/{a.id}/{kind}.md")
+        rel = rel_str(target)
+        related = head.get("related", "")
+        for q, h, _, _ in all_active_cards() + all_archived_cards():
+            other = card_docs(h).get(kind)
+            if other and doc_path(other) == target:
+                die(f"这份文件已登记在 {h.get('id')} 下，请到那张卡更新。", 2)
+            if other and (h.get("id") == related or h.get("related") == a.id):
+                print(f"提示：关联卡 {h['id']} 已有{label}文档 {other}，如是同一件事请更新那份。")
+        exists = target.is_file()
+        if exists:
+            refuse_secrets(target.read_text(encoding="utf-8", errors="replace"), rel)
+        old_text = p.read_text(encoding="utf-8")
+        docs[kind] = rel
+        head["docs"] = "; ".join(f"{k}={docs[k]}" for k in DOC_KINDS if k in docs)
+        head["updated"] = f"{now_str()} {who}"
+        text = dump_card(head, title_line, sections)
+        refuse_card(text, old_text, a.id)
+        if not exists:
+            atomic_write(target, f"# {head.get('title', a.id)} · {label}\n\n任务卡：{a.id}\n")
+        atomic_write(p, text)
+        if not stays_here(rel, target):
+            run_git("add", "-f", "--", rel)
+        git_commit_paths(f"doc {a.id} {kind} by {who}", [p, *clean_docs(head, sections), *rebuild_indexes()], auto_push=True)
+    print(f"{'已登记' if exists else '已新建'}{label}文档：{rel}")
+    print("以后同类内容都更新这一份，关键结论在卡上留一两句。")
+    if in_git_repo() and not trackable_docs([target]):
+        print("[提醒] 这份文件被 Git 忽略，其他设备看不到。需要同步的文档请放在 docs/。")
+
+
+def clean_docs(head: dict[str, str], sections: dict[str, str]) -> list[Path]:
+    """The card's files that may be committed with it. A file with a secret is held back, not the card."""
+    paths = []
+    for raw in card_files(head, sections):
+        if (fp := doc_path(raw)) and fp.is_file():
+            if reason := keep_local(fp):
+                print(f"[提醒] {raw} {reason}，未提交。请先处理。")
+            else:
+                paths.append(fp)
+    return trackable_docs(paths)
+
+
+def screened(rels: Iterable[str]) -> tuple[list[Path], list[str]]:
+    """Split changed files into those that may be committed and those that stay here, and say why."""
+    paths, held = [], []
+    for rel in rels:
+        fp = ROOT / rel
+        if fp.is_symlink() or not fp.is_file():
+            continue
+        if reason := keep_local(fp):
+            print(f"[提醒] {rel} {reason}，未提交。")
+            held.append(rel)
+        else:
+            paths.append(fp)
+    return paths, held
+
+
+def loose_docs() -> tuple[list[Path], list[str]]:
+    """Changed files for sync to commit (everything readable under docs/, plus files a card lists), and the ones held back."""
+    listed = {rel_str(fp) for _, h, _, secs in all_active_cards() + all_archived_cards()
+              for raw in card_files(h, secs) if (fp := doc_path(raw))}
+    changed = dirty_files()
+    # Deleting a version that sync had set aside is how someone reports it as merged.
+    merged = [ROOT / rel for rel in changed if rel.startswith(SET_ASIDE + "/") and not os.path.lexists(ROOT / rel)]
+    paths, held = screened(rel for rel in changed if rel in listed or rel.startswith("docs/"))
+    return merged + paths, held
+
+
+def changed_knowledge() -> tuple[list[Path], list[str]]:
+    """Changed knowledge files to commit, and the ones held back. Both empty unless the folder travels."""
+    import kb_merge, kb_sync
+    if not (root := knowledge_in_git()):
+        return [], []
+    folder = rel_str(root) + "/"
+    changed = [rel for rel in dirty_files() if rel.startswith(folder) and SPARE_MARK not in rel]
+    gone = [rel for rel in changed if not os.path.lexists(ROOT / rel)]
+    held = []
+    if len(gone) > sum(1 for _ in kb_sync.visible_pages(root)):
+        print(f"[提醒] {folder} 少了 {len(gone)} 个文件，比剩下的页面还多，没有同步这些删除。误删就运行 git checkout -- {shlex.quote(folder)} 找回；"
+              f"确实要删，先运行 git add -u -- {shlex.quote(folder)} 和 git commit，再同步。")
+        held = gone
+    ledger = folder + kb_merge.LEDGER
+    if ledger in changed and ledger not in held and ledger_lost(ledger):
+        print(f"[提醒] {ledger} 的记录比已提交的少，可能被误删或覆盖，没有同步。找回：git checkout -- {shlex.quote(ledger)}")
+        held.append(ledger)
+    records = {folder + name for name in kb_merge.RECORDS}
+    sure = [rel for rel in changed if rel not in held and (rel in gone or rel in records)]
+    paths, kept = screened(rel for rel in changed if rel not in held and rel not in sure)
+    return [*paths, *(ROOT / rel for rel in sure)], held + kept
+
+
+def ledger_lost(rel: str) -> bool:
+    """Knowledge records are only ever added. Fewer than before means the file was lost or overwritten."""
+    def count(text):
+        try:
+            return len(json.loads(text)["records"])
+        except (ValueError, KeyError, TypeError):
+            return -1
+    fp = ROOT / rel
+    return count(fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else "") < count(run_git("show", "HEAD:" + rel).stdout)
+
+
+def set_aside_copies() -> list[str]:
+    """Versions a sync could not use. Each one waits until somebody has merged it back and deleted it."""
+    found = list((ROOT / SET_ASIDE).rglob("*"))
+    if root := knowledge_folder()[0]:
+        found += root.rglob(f"*{SPARE_MARK}*")
+    return sorted(shown_path(p) for p in found if p.is_file())
+
+
+def trackable_docs(paths: list[Path]) -> list[Path]:
+    """Leave out documents the user keeps outside Git."""
+    if not in_git_repo():
+        return []
+    return [p for p in paths if run_git("check-ignore", "-q", "--", rel_str(p)).returncode == 1]
+
+
+def output_place(raw: str) -> tuple[str, Path | None]:
+    """How a finished file is written on the card, and the file itself when this device can open it."""
+    if re.match(r"(?i)https?://", raw) or (os.name != "nt" and re.match(r"[A-Za-z]:[\\/]|\\\\", raw)):
+        return raw, None
+    fp = (ROOT / Path(raw).expanduser()).resolve()
+    return (rel_str(fp) if fp.is_relative_to(ROOT) else fp.as_posix()), fp
+
+
+def cmd_out(a: argparse.Namespace) -> None:
+    with repo_lock():
+        p, head, title_line, sections = load_card(a.id, include_archive=True)
+        rows = output_rows(sections)
+        if not (a.path or "").strip():
+            if a.note is not None or a.private or a.remove:
+                die("请写明成品的路径或网址。", 2)
+            print("\n".join(output_lines(sections)) or "这张卡还没有登记成品。")
+            return
+        who, reason = default_actor(a.who), ""
+        raw, fp = output_place(one_line(a.path, "成品路径"))
+        if "｜" in raw:
+            die("路径里不能有「｜」。", 2)
+        tracked = fp is not None and run_git("ls-files", "--error-unmatch", "--", raw).returncode == 0 if in_git_repo() else False
+        if a.remove:
+            logged = require_owner(head, who, a.id, "取消成品登记", authorized=a.authorized)
+            if raw not in rows:
+                die(f"这张卡没有登记过 {raw}。", 2)
+            sections["日志"] = (sections.get("日志", "") + logged).strip()
+            del rows[raw]
+        else:
+            if fp and not fp.exists():
+                die(f"找不到这份文件：{raw}", 2)
+            if raw.split("/")[0] in ("tasks", ".git"):
+                die("任务卡和 Git 自己的文件不用登记。", 2)
+            if kind := next((k for k, doc in card_docs(head).items() if doc == raw), ""):
+                reason = stays_here(raw, fp)
+                if not reason and not tracked:
+                    run_git("add", "-f", "--", raw)
+                    git_commit_paths(f"doc {a.id} {kind}", [fp], auto_push=True)
+                print(f"{raw} 已经是这张卡的{DOC_KINDS[kind]}文档，不用再登记，" + (f"但不会同步：{reason}。" if reason else "会随卡同步。"))
+                return
+            note, state, _ = rows.get(raw, ["-", "", ""])
+            if a.note is not None:
+                note = one_line(a.note, "说明").replace("｜", "|")
+            if fp is None:
+                state = "链接" if raw[1] != ":" and raw[0] != "\\" else "在其他电脑"
+            elif a.private or state.startswith("私密"):
+                state = f"私密，仅在 {DEVICE}"
+            else:
+                reason = stays_here(raw, fp)
+                state = f"仅在 {DEVICE}" if reason else SYNCED
+            rows[raw] = [note, state, f"{dt.datetime.now(TZ):%Y-%m-%d} {who}"]
+        old_text = p.read_text(encoding="utf-8")
+        sections["成品"] = "\n".join("- " + "｜".join([path, *cells]) for path, cells in rows.items())
+        if not rows:
+            del sections["成品"]
+        head["updated"] = f"{now_str()} {who}"
+        text = dump_card(head, title_line, sections)
+        refuse_card(text, old_text, a.id)
+        parse_card(text, a.id)
+        atomic_write(p, text)
+        if not a.remove and state == SYNCED and not tracked:
+            run_git("add", "-f", "--", raw)
+        git_commit_paths(f"out {a.id} by {who}", [p, *clean_docs(head, sections), *rebuild_indexes()], auto_push=True)
+    if a.remove:
+        print(f"已取消登记：{raw}。文件没有动。")
+        return
+    print(f"已登记成品：{raw}（{state}" + (f"：{reason}" if reason else "") + "）")
+    if tracked and state.startswith("私密"):
+        print("[提醒] 这份文件同步过，以前的版本还在 Git 里。以后的改动不再提交，要从 Git 里撤出请先问用户。")
+
+
 def trace_context_size(value: str) -> int:
     message = f"上下文窗口须为 0 到 {TRACE_CONTEXT_MAX} 的整数。"
     try:
@@ -1022,6 +1679,15 @@ def trace_context_size(value: str) -> int:
     if not 0 <= size <= TRACE_CONTEXT_MAX:
         raise argparse.ArgumentTypeError(message)
     return size
+
+
+def _context_text(row: dict) -> str:
+    """A neighbouring message, shortened: whole answers can push the line that was asked for off the screen."""
+    text = row["text"]
+    if len(text) <= 1200:
+        return text
+    return (f"{text[:300]}\n……（中间省略 {len(text) - 1100} 字，看全文：python3 tools/tm.py trace --ref {row['id']} --context 0）……\n"
+            f"{text[-800:]}")
 
 
 def cmd_trace(a: argparse.Namespace) -> None:
@@ -1048,16 +1714,17 @@ def cmd_trace(a: argparse.Namespace) -> None:
                 metadata.append("speaker=未知")
             if not (row.get("ts") or row.get("date")):
                 metadata.append("ts=未知")
-            messages.append("\n".join((marker, *metadata, "", row["text"])))
+            messages.append("\n".join((marker, *metadata, "", row["text"] if row is match else _context_text(row))))
         print(kb_safety.fence_untrusted("\n\n".join(messages), label="历史原文证据"))
         if before or after:
             hint = (f"若未获取到关键信息，可用 --context N 扩大窗口（上限 {TRACE_CONTEXT_MAX}）。"
                     if a.context < TRACE_CONTEXT_MAX else f"已达到单侧 {TRACE_CONTEXT_MAX} 条上限。")
             print(f"提示：前后仍有未展开消息（前 {before} 条 / 后 {after} 条）。" + hint)
     for ref_id in missing:
-        print(f"{ref_id}：本机 raw/ 未找到（可能未同步原文层）")
+        count = len(raw_ref.completions(ref_id, index))
+        print(f"{ref_id}：" + (f"编号写得太短，对得上 {count} 条，写全一点再查" if count else "本机 raw/ 未找到（可能未同步原文层）"))
     if a.ref is not None:
-        cards, confirmed = raw_ref.find_card_backlinks(a.ref)
+        cards, confirmed = raw_ref.find_card_backlinks(matches[0]["id"] if matches else a.ref)
         print("引用任务卡：" + ("、".join(cards) or "无"))
         print("引用知识定稿：" + ("、".join(f"#{number}" for number in confirmed) or "无"))
 
@@ -1087,12 +1754,21 @@ def matches_clue(condition, news):
 
 
 def cmd_find(a: argparse.Namespace) -> None:
+    # '贵 菜' in quotes asks for both words, the same as without quotes.
+    terms = [word for text in a.terms or [] for word in text.lower().split()]
+    if a.raw:
+        if not terms:
+            die("find --raw 后面写要找的词。", 2)
+        find_raw(terms)
+        return
     if problems := conflicts(card_locations()):
         die("\n".join(problems.values()), 2)
-    terms = [t.lower() for t in (a.terms or [])]
+    if hint := setup_hint():
+        print("提示：" + hint, file=sys.stderr)
     matched = 0
     candidates = []
     pool = all_active_cards() + (all_archived_cards() if a.all else [])
+    checked = []
     if a.opportunity is not None and not a.opportunity.strip():
         die("请输入非空资讯。",2)
     if a.parked or a.opportunity:
@@ -1117,7 +1793,10 @@ def cmd_find(a: argparse.Namespace) -> None:
         head_text = " ".join(filter(None, [h.get("id", ""), h.get("title", ""), h.get("domain", ""), h.get("owner", ""), h.get("next", ""), h.get("tags", ""), h.get("related",""), h.get("source",""), h.get("when",""), h.get("category","")]))
         parts = [("头部", head_text)] + [(sec, secs.get(sec, "")) for sec in ALL_SECTIONS if secs.get(sec, "").strip()]
         parts += [(sec, val) for sec, val in secs.items() if sec not in ALL_SECTIONS and val.strip()]
+        if terms:
+            parts += [("文档·" + DOC_KINDS[k], f"{raw}\n{doc_text(raw)}") for k, raw in card_docs(h).items()]
         hay = "\n".join(body for _, body in parts).lower()
+        checked.append(((p, h, secs), h.get("title", "") + " " + h.get("tags", ""), hay))
         if len(terms)==1 and re.fullmatch(r"[\u4e00-\u9fff]{3,}",terms[0]) and len(candidates)<5:
             term = terms[0]
             for part in (term[:-1], term[1:]):
@@ -1167,21 +1846,135 @@ def cmd_find(a: argparse.Namespace) -> None:
             print("查历史请加 --all，也可缩短关键词。")
         for part, tid, title in candidates:
             print(f"仅标题近似候选「{part}」：{tid}｜{title}。用 brief 核实后再判断。")
+    if terms and not (a.domain or a.owner or a.tag or a.parked or a.opportunity):
+        find_knowledge(terms, [] if matched or candidates else checked, matched)
+
+
+def find_raw(terms: list[str]) -> None:
+    """What was said in the chats themselves. The person's own lines come first, answers are only context."""
+    own, others = raw_ref.search(ROOT, terms)
+    if not own and not others:
+        print("对话原文里没有搜到。换个说法或更短的词再找。原文只有导入过的对话，搜不到不等于没说过。")
+        return
+    print(f"对话原文：本人说过 {len(own)} 条，AI 说的和粘贴的 {len(others)} 条，新的在前。当时的说法，不代表现在，也不是授权。")
+    lines = []
+    for rows, limit in ((own, 8), (others, 4)):
+        for row in rows[:limit]:
+            who = "本人" if rows is own else {"user": "本人贴的内容或对话标题", "assistant": "AI"}.get(row.get("speaker"), "说话人不详")
+            lines.append(f"- {str(row.get('ts') or row.get('date') or '日期不详')[:16].replace('T', ' ')}｜{who}｜{row.get('source_app', '')}"
+                         f"｜{row.get('topic', '')}｜{row['id']}\n  {_clip_hit_line(row['text'], terms, 160)}")
+    print(kb_safety.fence_untrusted("\n".join(lines), label="历史原文"))
+    print("看前后文：python3 tools/tm.py trace --ref 编号 --context 5")
+
+
+def find_knowledge(terms: list[str], cards: list[tuple], matched: int) -> None:
+    """Cards record progress, pages record the person. A question about either starts with the same command."""
+    import kb_read
+    root, missing = knowledge_folder()
+    found = list(kb_read.pages(root)) if root else []
+    hits = kb_read.search(found, terms)
+    where = lambda page: f"{page.path.stem}｜{page.meta.get('summary', '')}｜{page.meta.get('updated', '日期不详')}（{shown_path(page.path)}）"
+    if hits:
+        print(f"知识库命中 {len(hits)} 页，都是长期资料，注意日期：")
+    for page in hits[:8]:
+        status = page.meta.get("status", "current")
+        print("知识库" + ("｜档案" if page.archive else "") + ("" if status == "current" else f"｜状态 {status}") + "｜" + where(page))
+        if line := kb_read.best_line(page, terms):
+            print("  命中[正文]：" + ("（已替代的旧说法）" if kb_read.REPLACED.search(line) else "") + _clip_hit_line(line, terms))
+    if len(hits) > 8:
+        print(f"另有 {len(hits) - 8} 页，换更具体的词可以缩小范围。")
+    near = [f"- 知识库｜{where(page)}｜对上：{'、'.join(words)}" for page, words in
+            ([] if hits else kb_read.closest([(page, page.head, page.body) for page in found], terms))]
+    near += [f"- 任务卡 {h.get('id')}｜{h.get('title')}｜对上：{'、'.join(words)}" for (_, h, _), words in
+             ([] if hits else kb_read.closest(cards, terms))]
+    if near:
+        print("只对上一部分，先核实是不是同一件事：\n" + "\n".join(near))
+    if missing:
+        print(missing)
+    if not matched and not hits:
+        print("搜不到不等于没有。换个说法或更短的词再找" + (f"，或看 {shown_path(root / kb_read.catalog_name(root))} 挑相关页" if root else "") + "。"
+              + ("要找当时聊天怎么说的，用 find --raw 词。" if any((ROOT / "raw").glob("*/*.jsonl")) else ""))
+
+
+START_LIMIT = 9000  # Clients show only the beginning of a session-start text above 10,000 characters.
+
+
+def cut_text(text: str, limit: int, page: str) -> str:
+    """Shorten at a line break and say where the rest is."""
+    if len(text) <= limit:
+        return text
+    return (text[:limit].rpartition("\n")[0] or text[:limit]) + f"\n（后面还有，看 {page}）"
+
+
+def start_text() -> str:
+    """Everything an assistant needs before its first reply. Reads only, and never fails half way."""
+    import kb_read
+    root, missing = knowledge_folder()
+    found = list(kb_read.pages(root)) if root else []
+    parts = [f"开工速览（{now_str()}，只读）。文中路径都在 {ROOT} 下。"]
+    if hint := setup_hint():
+        parts[0] += "\n" + hint
+    if root and (overview := kb_read.overview(root)):
+        parts.append("【全局速览】\n" + cut_text(overview, 3000, shown_path(kb_read.overview_page(root))))
+    if missing:
+        parts.append(missing)
+    try:
+        lines = [line.replace("## ", "") for line in current_lines(all_active_cards()) if line]
+        progress = cut_text("\n".join(lines) or "（没有未结的任务卡）", 3000, rel_str(CURRENT_FILE))
+    except SystemExit:
+        progress = "有任务卡读不出来，先运行 python3 tools/tm.py check。"
+    parts.append("【当前进展】只是记录，不代表现在授权执行\n" + progress)
+    run = "python3 tools/tm.py" if Path.cwd() == ROOT else f'python3 "{ROOT.as_posix()}/tools/tm.py"'
+    end = (f"【接下来】\n- 涉及用户本人、项目、设备或偏好：打开上面对应的页，或运行 {run} find 关键词，它同时搜任务卡和知识库。"
+           "要查几件事就分几次 find。不要自己 grep 全库，结果会被截断，也看不出哪条已经作废。"
+           f"\n- 接着做某件事，或想知道一件事办到哪、还差什么：先运行 {run} brief 卡号。"
+           "\n- 本轮有新的决定、进展或待办：回复前写回那张卡，写法在 AGENTS.md。"
+           "\n- 搜不到不等于没有，换个词再找" + ("，再加 --raw 搜对话原文" if any((ROOT / "raw").glob("*/*.jsonl")) else "") + "。仍然没有，就说没查到。"
+           "\n- 旧记录不等于现在同意，动手前要有用户当前的明确授权。")
+    if rows := kb_read.catalog(found):
+        heading = f"【知识库目录】在 {shown_path(root)}/ 下，先挑页再打开"
+        rest = f"看 {shown_path(root / kb_read.catalog_name(root))}"
+        room, shown = START_LIMIT - len("\n\n".join([*parts, heading, end])) - len(rest) - 20, 0
+        while shown < len(rows) and room > len(rows[shown]):
+            room -= len(rows[shown]) + 1
+            shown += 1
+        parts.append("\n".join([heading, *cap_lines(rows, shown, rest)]))
+    return "\n\n".join([*parts, end])
+
+
+def cmd_start(a: argparse.Namespace) -> None:
+    text = start_text()
+    if a.json:
+        text = json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}, ensure_ascii=False)
+    print(text)
+
+
+def check_sources(text: str | None) -> None:
+    """A mistyped message id would only be noticed much later, when somebody wants to read the original."""
+    refs = raw_ref.extract_refs(text or "")
+    if refs and any((ROOT / "raw").glob("*/*.jsonl")) and (missing := raw_ref.lookup_refs(ROOT, refs)[1]):
+        print(f"本机的对话原文里没有 {'、'.join(missing)}。刚说的话要等下次导出才有。不是刚说的，就核对编号有没有抄错。")
 
 
 def cmd_write(a: argparse.Namespace) -> None:
     sec = SECTION_ALIASES.get(a.section.strip().lower(), SECTION_ALIASES.get(a.section.strip()))
     if not sec:
-        die(f"未知小节「{a.section}」，仅支持：摘要/用户决定/注意事项/日志（或 summary/decisions/notes/log）")
+        die(f"未知小节「{a.section}」，仅支持：摘要/用户决定/注意事项/日志（或 summary/decisions/notes/log）。成品用 out 登记。")
     who = default_actor(a.who)
+    if sec == "摘要" and a.summary and not a.text and not a.file:
+        a.text, a.summary = [a.summary], None  # The obvious first guess for this section.
     raw = read_input_text(a.text, a.file)
     if not raw:
-        die("写入内容不能为空。")
+        die("写入内容不能为空。正文写在小节后面，长的写进文件再用 --file。")
     content = sanitize_section_body(raw)
     refuse_mojibake(content, f"写入 {a.id} 的「{sec}」")
     refuse_secrets(content, f"写入 {a.id} 的「{sec}」")
     with repo_lock():
-        p, head, title_line, sections = load_card(a.id, include_archive=False)
+        # A finished card still takes a late line in its log. Everything else about it is settled.
+        p, head, title_line, sections = load_card(a.id, include_archive=sec == "日志")
+        old_text = p.read_text(encoding="utf-8")
+        someone_elses = head.get("owner") not in (None, "", "@shared", who)
+        summary_before = sections.get("摘要", "") if someone_elses and head.get("pending_review") != "yes" else ""
         if head.get("category") and "初始记录" not in sections and sec in ("摘要","用户决定"):
             sections["初始记录"]=sections["摘要"]
         if a.expect_version:
@@ -1209,12 +2002,13 @@ def cmd_write(a: argparse.Namespace) -> None:
             sections["日志"] = (sections.get("日志","") + f"\n- {now_str()} {who}：{line}").strip()
         direct = sec == "用户决定" and a.kind == "原话" and a.source
         if a.authorized is not None:
-            guard_revision(a,p)
+            if sec != "日志":
+                guard_revision(a,p)
             history("授权代更 " + sec + " · " + one_line(a.authorized,"授权来源"))
         elif who != head.get("owner") and direct:
             guard_revision(a,p)
         elif not a.evidence:
-            require_owner(head, who, a.id, f"write {sec}")
+            require_owner(head, who, a.id, f"写「{sec}」")
         if a.title is not None:
             guard_revision(a,p)
             if sec not in ("摘要","用户决定") or (sec=="用户决定" and (not direct or not a.summary)):
@@ -1250,7 +2044,7 @@ def cmd_write(a: argparse.Namespace) -> None:
             if sec not in ("日志","注意事项") or a.evidence is not None:
                 die("普通来源配合日志或注意事项。核实证据请单用 --evidence。",2)
             content="【来源 · "+one_line(a.source,"来源")+"】"+content
-        if a.replaces is not None and not a.replaces.isdecimal():
+        if not all(n.isdecimal() for n in a.replaces or ()):
             die("请提供要替代的决定编号。",2)
         if a.summary is not None and sec != "用户决定":
             die("--summary 只用于替代决定。", 2)
@@ -1270,11 +2064,13 @@ def cmd_write(a: argparse.Namespace) -> None:
                 change_status(head,target)
             if a.replaces:
                 guard_revision(a,p)
-                if a.replaces not in active_decisions(sections.get(sec,"")): die("目标决定已失效或不存在",2)
-                content+=f" ⟦替代:{a.replaces}⟧"
+                if not set(a.replaces) <= set(active_decisions(sections.get(sec,""))): die("目标决定已失效或不存在",2)
+                content+="".join(f" ⟦替代:{n}⟧" for n in dict.fromkeys(a.replaces))
             if a.replaces or a.summary is not None or a.next is not None or a.retire or a.status:
                 guard_revision(a,p)
-                sections["日志"]=(sections.get("日志","")+"\n- "+now_str()+" 决定变更前摘要："+sections["摘要"].replace("\n"," / ")+" 下一步："+head["next"]).strip()
+                before = " 决定变更前摘要：" + sections["摘要"].replace("\n", " / ") + " 下一步：" + head["next"]
+                if not any(line.endswith(before) for line in sections.get("日志", "").splitlines()):
+                    sections["日志"] = (sections.get("日志", "") + "\n- " + now_str() + before).strip()
                 if a.summary and a.next is None and status_of(head)=="parked":
                     a.next="none"
                 if a.summary is not None or a.next is not None:
@@ -1286,7 +2082,7 @@ def cmd_write(a: argparse.Namespace) -> None:
                     head["pending_review"]="yes"
                     sections["摘要"]="- 现状：决定已变更，待核对摘要与注意事项。"
                     head["next"]="核对最新决定与限制后重写摘要"
-        if head.get("form")=="light" or ("form" not in head and set(sections)=={"摘要"}):
+        if not is_archived_path(p) and (head.get("form")=="light" or ("form" not in head and set(sections)=={"摘要"})):
             if not a.mention and not (sec=="日志" and status_of(head)=="parked" and head.get("category")):
                 head["form"]="standard"
                 for k in ALL_SECTIONS:
@@ -1298,16 +2094,18 @@ def cmd_write(a: argparse.Namespace) -> None:
             guard_revision(a,p)
             if status_of(head) == "parked" and a.status and normalize_status(a.status) == "active" and (a.next or "").strip().lower() in VAGUE_NEXT:
                 die("从搁置恢复时需明确下一步。",2)
+            review, changed = needs_review(head, sections), changed_decisions(head, sections)
             if a.next:
                 head["next"] = a.next.strip()
             elif m_next := re.search(r"^- (?:Next|next|下一步)[：:]\s*(.+)$", content, re.M):
                 head["next"] = m_next.group(1).strip()
-            if needs_review(head, sections):
+            if review:
                 if status_of(head)=="parked" and not a.next and (not a.status or normalize_status(a.status)=="parked"):
                     head["next"]="none"
                 elif not a.next or not a.next.strip():
                     die("决定变更后请核对注意事项并同时传入 --next。", 2)
                 head.pop("pending_review", None)
+            if review or changed:
                 head["reviewed_decisions"] = decision_digest(sections)
             sections["摘要"] = normalize_step(content,head["next"])
             if a.status:
@@ -1321,6 +2119,7 @@ def cmd_write(a: argparse.Namespace) -> None:
                 head["tags"] = a.tags.strip()
         else:
             existing = sections.get(sec, "").strip()
+            content = re.sub(r"\n(?=[^\n])", "\n  ", content)  # Later lines stay part of this entry.
             if sec in ("用户决定", "注意事项"):
                 nums = [int(m.group(1)) for m in re.finditer(r"^- \[(\d+)\]", existing, re.M)]
                 entry = f"- [{(max(nums) + 1) if nums else 1}] {now_str()} {who}：{content}"
@@ -1332,41 +2131,60 @@ def cmd_write(a: argparse.Namespace) -> None:
             head["reviewed_decisions"] = decision_digest(sections)
         head["updated"] = f"{now_str()} {who}"
         out = dump_card(head, title_line, sections)
-        refuse_secrets(out, a.id)
+        refuse_card(out, old_text, a.id)
         _, _, reparsed = parse_card(out, a.id)
         for k, v in orig_sections.items():
             if k != sec and reparsed.get(k) != v:
                 die(f"写入自检失败：未修改分节「{k}」发生变化，已拒绝落盘。", 2)
         atomic_write(p, out)
-        git_commit_paths(f"write {a.id} {sec} by {who}", [p, *rebuild_indexes()], auto_push=True)
+        version = revision(p)
+        git_commit_paths(f"write {a.id} {sec} by {who}", [p, *clean_docs(head, sections), *rebuild_indexes()], auto_push=True)
     print(f"已写入 {a.id}「{sec}」（by {who}）")
     if a.status:
         print(f"状态：{STATUS_LABELS[status_of(head)]}（{status_of(head)}）")
+    if (a.summary or sec=="摘要") and (lost := left_out(summary_before, sections["摘要"])):
+        print("旧摘要整段换掉了，下面这些新摘要没提到。过时的不用管，仍有效的请补回去，不然接手的人看不到：\n"
+              + "".join(f"  - {part[:120]}\n" for part in lost[:20]) + (f"  （还有 {len(lost) - 20} 句）\n" if len(lost) > 20 else "")
+              + f"  python3 tools/tm.py write {a.id} summary --as {shlex.quote(who)} --authorized "
+              f"{shlex.quote(a.authorized or a.source)} --expect-version {version} 完整的新摘要")
     if sec=="用户决定" and not a.title and (a.replaces or a.retire):
         print("请核对标题是否含失效内容。可用 write ID summary --title 新标题 配合最新版本改题。")
     if sec=="用户决定" and needs_review(head,sections):
         print("旧动作已暂停，核对后用 write 更新摘要及下一步。")
+    elif sec=="用户决定" and status_of(head)!="parked" and changed_decisions(head,sections):
+        print("这条决定像是只停一部分，没有自动暂停。" + ASK_SCOPE)
+    check_sources("\n".join(filter(None, (a.source, a.evidence))))
+
+
+OWN_WORDS = re.compile(r"(?:本人|用户)[^。；\n]{0,12}(?:说|定|要求|明确|确认|同意|改口)|原话")
 
 
 def cmd_note(a: argparse.Namespace) -> None:
     who = default_actor(a.who)
     with repo_lock():
-        _, head, _, _ = load_card(a.id, include_archive=False)
+        p, head, title_line, sections = load_card(a.id, include_archive=bool(a.ack))
         d = inbox_dir_for(a.id)
         if a.ack or a.ack_all:
-            require_owner(head, who, a.id, "note --ack")
+            granted = require_owner(head, who, a.id, "确认留言", authorized=a.authorized)
             valid = {np.name: np for np in inbox_notes(a.id)}
             if a.ack_all: die("已停用批量确认，请逐条 --ack 文件名。",2)
             if a.ack not in valid: die("留言不存在",2)
             targets=[valid[a.ack]]
+            if granted:
+                old_text = p.read_text(encoding="utf-8")
+                sections["日志"] = (sections.get("日志", "") + granted + f" · {a.ack}").strip()
+                head["updated"] = f"{now_str()} {who}"
+                text = dump_card(head, title_line, sections)
+                refuse_card(text, old_text, a.id)
+                atomic_write(p, text)
             for tp in targets:
                 tp.unlink()
             if d.is_dir() and not any(d.iterdir()):
                 d.rmdir()
             if d.parent.is_dir() and not any(d.parent.iterdir()):
                 d.parent.rmdir()
-            git_commit_paths(f"note ack {a.id} by {who}", [*targets, *rebuild_indexes()], auto_push=True)
-            print(f"已清理 {a.id} 暂存留言 {len(targets)} 条（by {who}）")
+            git_commit_paths(f"note ack {a.id} by {who}", [p, *targets, *clean_docs(head, sections), *rebuild_indexes()], auto_push=True)
+            print(f"已清理 {a.id} 暂存留言 1 条（by {who}）")
             return
 
         content = read_input_text(a.text, a.file)
@@ -1378,8 +2196,15 @@ def cmd_note(a: argparse.Namespace) -> None:
         safe_who = re.sub(r"[^A-Za-z0-9_-]+", "_", who).strip("_")[:20] or "actor"
         np = d / f"{now_stamp()}-{safe_who}-{secrets.token_hex(2)}.md"
         atomic_write(np, final_note)
-        git_commit_paths(f"note {a.id} by {who}", [np, *rebuild_indexes()], auto_push=True)
+        version = revision(p)
+        git_commit_paths(f"note {a.id} by {who}", [np, *clean_docs(head, sections), *rebuild_indexes()], auto_push=True)
     print(f"已写入 {a.id} 暂存区：{rel_str(np)}（未改动主卡，下次 brief/sync 自动置顶提示）")
+    if OWN_WORDS.search(content):
+        print("留言不会改变卡的状态、下一步和决定。里面要是有本人的决定（先不做、改期、换做法），不用等负责人，现在就直接写进卡里，负责人不变：\n"
+              f"  python3 tools/tm.py write {a.id} decisions --as {shlex.quote(who)} --kind 原话 --source 出处 "
+              f"--expect-version {version} --status parked --summary 完整的新摘要 本人原话\n"
+              "新摘要会换掉整段旧的，仍有效的内容要写全。"
+              "说了哪天再看的，改用 --status waiting，再加 --next 写明日期和要做什么。")
 
 
 def cmd_close(a: argparse.Namespace) -> None:
@@ -1388,6 +2213,7 @@ def cmd_close(a: argparse.Namespace) -> None:
     with repo_lock():
         p, head, title_line, sections = load_card(a.id, include_archive=settle_only)
         guard_revision(a,p)
+        old_text = p.read_text(encoding="utf-8")
         sections["摘要"]=normalize_step(sections["摘要"],head["next"])
         already_archived = is_archived_path(p)
         if (a.owner and a.owner.strip() != head.get("owner") and status_of(head) in ("waiting","parked")
@@ -1396,8 +2222,7 @@ def cmd_close(a: argparse.Namespace) -> None:
         is_claim = STATUS_ALIASES.get(head.get("status", "").lower(), "") == "handoff" and a.owner and a.owner.strip() == who
         if a.force and not (a.owner == who and not (a.done or a.cancel or a.status or a.next or a.settle)):
             die("强制改派只允许单独认领，其他更改另行核对。",2)
-        if not is_claim:
-            require_owner(head, who, a.id, "close", force=a.force)
+        granted = "" if is_claim else require_owner(head, who, a.id, "改状态或结案", force=a.force, authorized=a.authorized)
         if status_of(head)=="parked" and a.status and normalize_status(a.status)=="active" and (a.next or "").strip().lower() in VAGUE_NEXT:
             die("恢复搁置事项请明确下一步。",2)
         if a.status and (a.done or a.cancel) or (a.done and a.cancel):
@@ -1452,6 +2277,7 @@ def cmd_close(a: argparse.Namespace) -> None:
             head["form"]="standard"
             for k in ALL_SECTIONS:
                 sections.setdefault(k,"")
+        sections["日志"] = (sections.get("日志", "") + granted).strip()
         if not a.summary and changes:
             sections["日志"]=(sections.get("日志","")+f"\n- {now_str()} {who}："+"；".join(changes)).strip()
         if a.summary:
@@ -1466,7 +2292,7 @@ def cmd_close(a: argparse.Namespace) -> None:
 
         head["updated"] = f"{now_str()} {who}"
         out = dump_card(head, title_line, sections)
-        refuse_secrets(out, a.id)
+        refuse_card(out, old_text, a.id)
         parse_card(out, a.id)
 
         targets: list[Path] = []
@@ -1482,7 +2308,7 @@ def cmd_close(a: argparse.Namespace) -> None:
             atomic_write(p, out)
             targets.append(p)
             final_path = p
-        git_commit_paths(f"close {a.id} by {who}", [*targets, *rebuild_indexes()], auto_push=True)
+        git_commit_paths(f"close {a.id} by {who}", [*targets, *clean_docs(head, sections), *rebuild_indexes()], auto_push=True)
     print(f"已更新 {a.id}：{'，'.join(changes)}" + (f"（已归档至 {rel_str(final_path)}）" if archive_card else ""))
 
 
@@ -1499,46 +2325,189 @@ def dirty_files() -> list[str]:
 
 
 def is_derived_index(rel: str) -> bool:
-    return rel in ("INDEX.md", "tasks/ARCHIVE.md") or bool(re.fullmatch(r"tasks/[^/]+/INDEX\.md", rel))
+    return rel in ("INDEX.md", "tasks/ARCHIVE.md", "tasks/CURRENT.md") or bool(re.fullmatch(r"tasks/[^/]+/INDEX\.md", rel))
 
 
-def pull_rebase(remote: str, branch: str) -> str | None:
-    ls = run_git("ls-remote", "--exit-code", "--heads", remote, branch, net=True)
-    if ls.returncode == 2:
-        return None
-    if ls.returncode != 0:
-        return f"连不上远端 {remote}：{clean_git_err(ls)}"
-    r = run_git("pull", "--rebase", "--no-autostash", remote, branch, net=True)
-    if r.returncode == 0:
-        return None
-    git_dir = Path(run_git("rev-parse", "--git-dir").stdout.strip())
-    if not git_dir.is_absolute():
-        git_dir = ROOT / git_dir
-    if not ((git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()):
-        return f"git pull --rebase 失败（未进入 rebase）：{clean_git_err(r)}"
+def is_card_file(rel: str) -> bool:
+    parts = rel.split("/")
+    return parts[0] == "tasks" and len(parts) > 2 and "inbox" not in parts and rel.endswith(".md") and not is_derived_index(rel)
 
-    def abort(reason: str) -> str:
-        ab = run_git("rebase", "--abort")
-        return f"{reason}（已 rebase --abort 保住本地提交）" if ab.returncode == 0 else f"{reason}（警告：rebase --abort 失败：{clean_git_err(ab)}）"
 
-    for _ in range(30):
-        if not ((git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()):
+SET_ASIDE, SPARE_MARK = "docs/sync-conflicts", ".本机原稿-"
+
+
+class MergeStopped(Exception):
+    """Joining the other device's changes failed. Nothing was changed locally."""
+
+
+def git_raw(*args: str, data: bytes | None = None, index: str = "", ok=(0,)) -> bytes:
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", **({"GIT_INDEX_FILE": index} if index else {}))
+    r = subprocess.run(["git", "-C", str(ROOT), "-c", "core.quotepath=false", *args],
+                       input=data, capture_output=True, timeout=60, env=env)
+    if r.returncode not in ok:
+        raise MergeStopped(SECRET_IN_URL.sub(r"\1***@", r.stderr.decode("utf-8", "replace").strip())[:400])
+    return r.stdout
+
+
+def merge_commits(mine: str, theirs: str) -> tuple[str, list[str]]:
+    """Join two histories without touching the working files. Returns the new commit and what to tell the user."""
+    import kb_merge, kb_sync
+    said, stamp = [], now_stamp()
+    knowledge = knowledge_folder()[0]
+    folder = rel_str(knowledge) + "/" if knowledge and knowledge.is_relative_to(ROOT) else ""
+    catalog = rel_str(page) if folder and (page := kb_sync.catalog_page(knowledge)) else ""
+    base = git_raw("merge-base", mine, theirs, ok=(0, 1)).decode().split()
+    if not base:
+        raise MergeStopped("本机和远端没有共同的历史，可能连错了仓库")
+
+    def cards(rev):
+        """Card id -> (path, blob) at one version."""
+        found = {}
+        for line in git_raw("ls-tree", "-r", "-z", rev, "--", "tasks").decode("utf-8", "replace").split("\0"):
+            if line and is_card_file(rel := line.split("\t", 1)[1]):
+                found[Path(rel).stem] = (rel, line.split()[2])
+        return found
+
+    with tempfile.TemporaryDirectory(prefix="contextseed-merge-") as tmp:
+        git = lambda *args, **kw: git_raw(*args, index=str(Path(tmp) / "index"), **kw)
+        read = lambda sha: git_raw("cat-file", "blob", sha)
+        git("read-tree", "-i", "-m", "--aggressive", base[0], mine, theirs)
+        old, ours, upstream = cards(base[0]), cards(mine), cards(theirs)
+        placed = {tid: rel for side in (ours, upstream) for tid, (rel, _) in side.items()}
+
+        def put(rel, content, mode="100644"):
+            sha = git("hash-object", "-w", "--stdin", data=content).decode().strip()
+            git("update-index", "--add", "--cacheinfo", f"{mode},{sha},{rel}")
+
+        def set_aside(rel, content, why, whose="本机"):
+            """Keep the version that is not used where the user and the card's owner can both find it."""
+            copy = f"{SET_ASIDE}/{stamp}/{rel}"
+            put(copy, content)
+            said.append(f"{rel}：{why}。{whose}那份没有用，存到 {copy}")
+            card = next((part for part in Path(rel).with_suffix("").parts if part in placed), "")
+            if not card:
+                hits = git("grep", "--cached", "-l", "-z", "-F", "-e", "=" + rel, "-e", f"- {rel}｜", "--", "tasks", ok=(0, 1)).decode("utf-8", "replace")
+                card = next((Path(hit).stem for hit in hits.split("\0") if hit and is_card_file(hit)), "")
+            if card in placed and "/archive/" not in placed[card]:
+                note = f"{now_str()} 同步：{rel} {why}。{whose}那份没有用，存在 {copy}。请核对、合并，然后删掉它。\n"
+                put(f"tasks/{card.split('-', 1)[0]}/inbox/{card}/{now_stamp()}-sync-{secrets.token_hex(2)}.md", note.encode())
+
+        for tid in sorted(ours.keys() & upstream.keys()):
+            if ours[tid] == upstream[tid] or old.get(tid) in (ours[tid], upstream[tid]):
+                continue
+            versions = [read(side[tid][1]) if tid in side else None for side in (old, ours, upstream)]
+            for side in (ours, upstream):
+                git("update-index", "--force-remove", "--", side[tid][0])
+            parsed = []
+            for content in versions:
+                try:
+                    parsed.append(parse_card(content.decode("utf-8"), tid) if content else None)
+                except ValueError:
+                    parsed.append(None)
+            if not (parsed[1] and parsed[2]):
+                use, spare = (1, 2) if parsed[1] else (2, 1)
+                placed[tid] = (ours, upstream)[use - 1][tid][0]
+                put(placed[tid], versions[use])
+                set_aside((ours, upstream)[spare - 1][tid][0], versions[spare], "有一份格式读不出来，没有合并", ("本机", "另一台设备")[spare - 1])
+                continue
+            card, reasons = card_merge.merge_card(*parsed, now_str())
+            paths = sorted((side[tid][0] for side in (upstream, ours)), key=lambda rel: ("/archive/" in rel) != card_merge.closed(card[0]))
+            placed[tid] = paths[0]
+            if "/archive/" in paths[0] and not card_merge.closed(card[0]):
+                placed[tid] = rel_str(active_card_path(tid))
+            put(placed[tid], dump_card(*card).encode())
+            said.append(f"{tid}：" + ("、".join(reasons) + "，旧动作已暂停，请核对" if reasons else "两台设备都有改动，已自动合并"))
+
+        unmerged = {}
+        for line in git("ls-files", "-u", "-z").decode("utf-8", "replace").split("\0"):
+            if line:
+                meta, rel = line.split("\t", 1)
+                mode, sha, stage = meta.split()
+                unmerged.setdefault(rel, {})[stage] = (mode, sha)
+        for rel, found in sorted(unmerged.items()):
+            before, local, remote = (found.get(n) for n in "123")
+            derived = is_derived_index(rel) or rel == catalog
+            if derived or not (local and remote):
+                mode, sha = remote or local
+                put(rel, read(sha), mode)
+                if not derived:
+                    said.append(f"{rel}：一台设备删了，另一台还在改，已保留")
+                continue
+            a, b, c = read(local[1]), read(remote[1]), read(before[1]) if before else b""
+            mine_text, options = a, []
+            try:
+                if rel.startswith("raw/") and rel.endswith(".jsonl"):
+                    put(rel, card_merge.merge_records(a.decode(), b.decode()).encode())
+                    continue
+                if rel == "raw/cursors.json":
+                    merged = card_merge.merge_json(json.loads(a), json.loads(b))
+                    put(rel, (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode())
+                    continue
+                if folder and rel.startswith(folder):
+                    name = rel.removeprefix(folder)
+                    if name in kb_merge.RECORDS:
+                        put(rel, kb_merge.merge_records(name, c, a, b, now_str()))
+                        if name == kb_merge.LEDGER:
+                            said.append(f"{rel}：两台设备都有新记录，已接在一起。运行 python3 tools/context.py sync 刷新档案页")
+                        continue
+                    if name in kb_merge.CHANGELOGS:
+                        options = ["--union"]
+                    else:
+                        mine_text, c = kb_merge.align(name, a, b), kb_merge.align(name, c, b) if c else c
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass
+            names = [str(Path(tmp) / name) for name in ("local", "base", "remote")]
+            for name, content in zip(names, (mine_text, c, b)):
+                Path(name).write_bytes(content)
+            merged = subprocess.run(["git", "merge-file", "-p", *options, *names], capture_output=True, timeout=60)
+            put(rel, b if merged.returncode else merged.stdout, remote[0])
+            if merged.returncode:
+                set_aside(rel, a, "两台设备改了同一处")
+        tree = git("write-tree").decode().strip()
+    return git_raw("commit-tree", tree, "-p", mine, "-p", theirs, "-m", "sync merge").decode().strip(), said
+
+
+def catch_up(remote: str, branch: str) -> str | None:
+    """Bring in the other devices' commits. Returns an error, or None. Unsaved local edits are never touched."""
+    if not re.fullmatch(r"\S+", branch):
+        return "分支名不可用"
+    try:
+        ls = run_git("ls-remote", "--exit-code", "--heads", remote, branch, net=True)
+        if ls.returncode == 2:
             return None
-        unmerged = [x for x in run_git("diff", "--name-only", "--diff-filter=U", "-z").stdout.split("\0") if x]
-        if not unmerged or not all(is_derived_index(u) for u in unmerged):
-            return abort(f"拉取冲突（涉及非索引文件：{', '.join(unmerged) or '未知'}）：\n{clean_git_err(r)}")
-        for u in unmerged:
-            if run_git("checkout", "--ours", "--", u).returncode != 0:
-                if run_git("rm", "-f", "--", u).returncode != 0:
-                    return abort(f"清理派生索引冲突失败：{u}")
-            elif run_git("add", "--", u).returncode != 0:
-                return abort(f"暂存派生索引失败：{u}")
-        r = run_git("rebase", "--skip" if run_git("diff", "--cached", "--quiet").returncode == 0 else "--continue", noop_editor=True)
-        if r.returncode == 0:
-            return None
-        if not ((git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists()):
-            return f"rebase 续跑失败：{clean_git_err(r)}"
-    return abort(f"rebase 步数超限（>30）：\n{clean_git_err(r)}")
+        tracking = f"refs/remotes/{remote}/{branch}"
+        got = ls if ls.returncode else run_git("fetch", "--no-tags", remote, f"+refs/heads/{branch}:{tracking}", net=True)
+    except subprocess.TimeoutExpired:
+        return f"连不上远端 {remote}：超时"
+    if got.returncode != 0:
+        return f"连不上远端 {remote}：{clean_git_err(got)}"
+    mine, theirs = (run_git("rev-parse", rev).stdout.strip() for rev in ("HEAD", tracking))
+    behind = run_git("merge-base", "--is-ancestor", theirs, mine).returncode != 0
+    if not behind:
+        return None
+    try:
+        ahead = run_git("merge-base", "--is-ancestor", mine, theirs).returncode != 0
+        target, said = merge_commits(mine, theirs) if ahead else (theirs, [])
+    except (MergeStopped, subprocess.TimeoutExpired, OSError) as exc:
+        return f"和远端合并失败，本机提交没有变：{exc}"
+    # Git overwrites ignored files without asking, so a different local copy steps aside first.
+    for rel in run_git("diff", "--diff-filter=A", "--no-renames", "--name-only", "-z", mine, target).stdout.split("\0"):
+        fp = ROOT / rel
+        if rel and fp.is_file() and run_git("check-ignore", "-q", "--", rel).returncode == 0 \
+                and fp.read_bytes() != git_raw("cat-file", "blob", f"{target}:{rel}"):
+            spare = fp.with_name(f"{fp.stem}{SPARE_MARK}{now_stamp()}{fp.suffix}")
+            fp.rename(spare)
+            said.append(f"{rel}：本机原来有一份不同的，改名为 {spare.name}")
+    moved = run_git("reset", "--keep", target, net=True)
+    if moved.returncode != 0:
+        changed = set(run_git("diff", "--name-only", "-z", mine, target).stdout.split("\0"))
+        blocked = [f for f in dirty_files() if f in changed]
+        sent = ahead and run_git("push", remote, f"{target}:refs/heads/{branch}", net=True).returncode == 0
+        return ("本机的卡已经推送，但" if sent else "") + "远端的新内容还没落到本机，这些文件本机有没提交的改动：" + (
+            "、".join(blocked[:10]) or clean_git_err(moved)) + "。提交（sync --commit 文件）或还原后再同步一次"
+    if said:
+        print("和另一台设备合并：\n  " + "\n  ".join(said))
+    return None
 
 
 def print_unread_alerts(actor_filter: str | None) -> None:
@@ -1549,10 +2518,16 @@ def print_unread_alerts(actor_filter: str | None) -> None:
     ]
     if alerts:
         print(f"未读蜂群留言提醒{f'（{actor_filter} 名下）' if actor_filter else ''}：\n" + "\n".join(alerts))
+    for p, h, _, _ in all_archived_cards():
+        if CARD_ID_RE.match(h.get("id", "")) and (notes := inbox_notes(h["id"])):
+            print(f"{h['id']} 已归档，但还有 {len(notes)} 条没读的留言：{rel_str(notes[0].parent)}/。读完用 note {h['id']} --ack 文件名 清理。")
 
 
 def cmd_sync(a: argparse.Namespace) -> None:
-    with repo_lock():
+    if hint := setup_hint():
+        print("提示：" + hint, file=sys.stderr)
+    # The push lock always comes first, as in push_committed(), so the two can never wait for each other.
+    with file_lock(PUSH_LOCK, PUSH_WAIT), repo_lock():
         verify_entry_mirrors()
         if a.commit:
             who, paths = default_actor(a.who), []
@@ -1564,7 +2539,8 @@ def cmd_sync(a: argparse.Namespace) -> None:
                     die(f"拒绝提交仓库外路径：{raw}", 2)
                 files = [c for c in sorted(fp.rglob("*")) if ".git" not in c.parts and c.is_file()] if fp.is_dir() else ([fp] if fp.is_file() else [])
                 for f in files:
-                    refuse_secrets(f.read_text(encoding="utf-8", errors="replace"), rel_str(f))
+                    if reason := held_back(f.read_text(encoding="utf-8", errors="replace")):
+                        die(f"{rel_str(f)} {reason}，已拒绝提交。", 2)
                 paths.append(fp)
             git_commit_paths(f"manual sync commit by {who}", paths)
 
@@ -1576,9 +2552,15 @@ def cmd_sync(a: argparse.Namespace) -> None:
             print_unread_alerts(a.who)
             return
 
-        ro_hint = "\n提示：仍可只读查看索引（INDEX.md）及运行 brief / find 接手了解现状（本机内容可能不是最新）；写入前请注意冲突，禁止强推。"
-        if dirty := dirty_files():
-            die("工作区有未提交改动，sync 已拒（保护并发未保存文件，绝不 autostash）：\n  " + "\n  ".join(dirty[:10]) + ro_hint, 4)
+        held: list[str] = []
+        ro_hint = "\n提示：仍可用 brief / find 了解现状，本机内容可能不是最新。不要强推。"
+        rebuild_catalog()
+        for what, (paths, stay) in (("documents", loose_docs()), ("knowledge", changed_knowledge())):
+            held += stay
+            if paths:
+                git_commit_paths("sync " + what, paths)
+        if left := [rel for rel in dirty_files() if rel not in held]:
+            print("这些文件没有同步（不在 docs/ 里，也没登记在卡上）：" + "、".join(left[:5]) + (f" 等 {len(left)} 个" if len(left) > 5 else ""))
         branch = run_git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
         if not branch:
             die("当前处于 detached HEAD，无法 sync。" + ro_hint, 4)
@@ -1589,9 +2571,9 @@ def cmd_sync(a: argparse.Namespace) -> None:
             print_unread_alerts(a.who)
             return
 
-        if err := pull_rebase(remote, branch):
+        if err := catch_up(remote, branch):
             die(err + ro_hint, 4)
-        git_commit_paths("sync rebuild after pull", [*rebuild_indexes(), *sync_entry_mirrors()])
+        git_commit_paths("sync rebuild after pull", [*rebuild_indexes(), *sync_entry_mirrors(), *rebuild_catalog()])
 
         for attempt in (1, 2):
             p_r = run_git("push", remote, f"HEAD:refs/heads/{branch}", net=True)
@@ -1602,9 +2584,9 @@ def cmd_sync(a: argparse.Namespace) -> None:
                 return
             if attempt == 2:
                 die(f"推送仍被拒绝（未强推，本地提交安全）：{clean_git_err(p_r)}" + ro_hint, 4)
-            if err := pull_rebase(remote, branch):
+            if err := catch_up(remote, branch):
                 die(err + ro_hint, 4)
-            git_commit_paths("sync rebuild after retry pull", [*rebuild_indexes(), *sync_entry_mirrors()])
+            git_commit_paths("sync rebuild after retry pull", [*rebuild_indexes(), *sync_entry_mirrors(), *rebuild_catalog()])
 
 
 def kb_index(root):
@@ -1649,81 +2631,91 @@ def required_file_status(name):
 
 
 def cmd_check(a: argparse.Namespace) -> None:
-    history, review, completed, reverse = [], [], set(), set()
+    history, review, completed, reverse, idle = [], [], set(), set(), []
     errors, warnings, active_titles, today = list(conflicts(card_locations()).values()), [], [], dt.datetime.now(TZ).date()
-    for dom_dir in domain_dirs():
-        for p in active_paths(dom_dir):
-            if p.name == "INDEX.md":
-                continue
-            text = p.read_text(encoding="utf-8", errors="replace")
-            if hits := scan_secrets(text):
-                errors.append(f"{rel_str(p)}: 命中疑似敏感信息（{'、'.join(hits)}）")
-            try:
-                head, _, sections = parse_card(text, rel_str(p))
-            except ValueError as e:
-                errors.append(str(e))
-                continue
-            tid = head.get("id", "")
-            if tid != p.stem:
-                errors.append(f"{rel_str(p)}: 头部 id({tid}) 与文件名({p.stem})不一致")
-            elif tid.split("-", 1)[0] != dom_dir.name:
-                errors.append(f"{rel_str(p)}: 卡号领域前缀与文件夹({dom_dir.name})不一致")
-            if head.get("status","").lower() not in STATUS_ALIASES:
-                errors.append(f"{rel_str(p)}: 无效状态")
-            if needs_review(head, sections) and status_of(head)!="parked":
-                warnings.append(f"{rel_str(p)}: 决定变更未复核，暂停旧动作")
-            if not sections.get("摘要", "").strip():
-                errors.append(f"{rel_str(p)}: 缺少「## 摘要」或内容为空")
-            if any(v.strip()!=head.get("next") for v in STEP.findall(sections.get("摘要",""))):
-                errors.append(f"{rel_str(p)}: 下一步冲突")
-            current = "\n".join([head.get("next", ""), head.get("title", "")] +
-                [body for key, body in sections.items()
-                 if key not in {"迁移前原件", "日志", "用户决定", "初始记录"}])
-            if LEGACY_PATH_RE.search(current):
-                warnings.append(f"{rel_str(p)}: 当前引用含过期路径前缀")
-            elif LEGACY_PATH_RE.search(text):
-                history.append(tid)
-            for line in current.splitlines():
-                if line.startswith("必要文件："):
-                    result = required_file_status(line.partition("：")[2].strip())
-                    if result != "存在":
-                        (errors if result == "缺失" else warnings).append(f"{rel_str(p)}: 必要文件{result}")
-            if a.review and status_of(head) in ACTIVE_STATUSES:
-                refs = set(CARD_REF_RE.findall(current))
-                refs.add(head.get("related",""))
-                review.append((tid, refs, status_of(head)))
-            if STATUS_ALIASES.get(head.get("status", "").lower(), "") in ACTIVE_STATUSES:
-                if (u := parse_date(head.get("updated", ""))) and (today - u).days > 14:
-                    warnings.append(f"{rel_str(p)}: 已超过 {(today - u).days} 天未更新")
-                if head.get("next", "").strip().lower() in VAGUE_NEXT or head.get("next", "").strip() in VAGUE_NEXT:
-                    warnings.append(f"{rel_str(p)}: 下一步写得含糊（{head.get('next', '') or '空'}）")
-                active_titles.append((tid, head.get("title", "")))
-            if CARD_ID_RE.match(tid) and (notes := inbox_notes(tid)):
-                for np in notes:
-                    if nhits := scan_secrets(np.read_text(encoding="utf-8", errors="replace")):
-                        errors.append(f"{rel_str(np)}: 命中疑似敏感信息（{'、'.join(nhits)}）")
-                warnings.append(f"{rel_str(p)}: 暂存区有 {len(notes)} 条未消化留言")
+    unsaved = set(dirty_files()) if in_git_repo() else set()
+    for p, text in card_texts(open_paths):
+        domain = p.relative_to(TASKS_DIR).parts[0]
+        if hits := scan_secrets(text):
+            errors.append(f"{rel_str(p)}: 命中疑似敏感信息（{'、'.join(hits)}）")
+        try:
+            head, _, sections = parse_card(text, rel_str(p))
+        except ValueError as e:
+            errors.append(str(e))
+            continue
+        tid = head.get("id", "")
+        if tid != p.stem:
+            errors.append(f"{rel_str(p)}: 头部 id({tid}) 与文件名({p.stem})不一致")
+        elif tid.split("-", 1)[0] != domain:
+            errors.append(f"{rel_str(p)}: 卡号领域前缀与文件夹({domain})不一致")
+        if head.get("status","").lower() not in STATUS_ALIASES:
+            errors.append(f"{rel_str(p)}: 无效状态")
+        for kind, raw in card_docs(head).items():
+            if not (fp := doc_path(raw)) or not fp.is_file():
+                warnings.append(f"{rel_str(p)}: 登记的文档在本机找不到 {raw}")
+            elif raw.startswith("bots/") and not stays_here(raw, fp) and not trackable_docs([fp]):
+                warnings.append(f"{rel_str(p)}: 文档还没进 Git，其他设备看不到 {raw}（再运行一次 doc {tid} {DOC_KINDS[kind]} 就会带上）")
+        for raw, (_, state, _) in output_rows(sections).items():
+            if output_missing(raw, state):
+                warnings.append(f"{rel_str(p)}: 登记的成品在本机找不到 {raw}")
+        for raw in card_files(head, sections):
+            if hits := scan_secrets(doc_text(raw)):
+                errors.append(f"{raw}: 命中疑似敏感信息（{'、'.join(hits)}）")
+            elif raw in unsaved:
+                warnings.append(f"{rel_str(p)}: 文件改了还没提交 {raw}（再写一次这张卡，或运行 sync）")
+        if needs_review(head, sections) and status_of(head)!="parked":
+            warnings.append(f"{rel_str(p)}: 决定变更未复核，暂停旧动作")
+        if not sections.get("摘要", "").strip():
+            errors.append(f"{rel_str(p)}: 缺少「## 摘要」或内容为空")
+        if any(v.strip()!=head.get("next") for v in STEP.findall(sections.get("摘要",""))):
+            errors.append(f"{rel_str(p)}: 下一步冲突")
+        current = "\n".join([head.get("next", ""), head.get("title", "")] +
+            [body for key, body in sections.items()
+             if key not in {"迁移前原件", "日志", "用户决定", "初始记录"}])
+        if LEGACY_PATH_RE.search(current):
+            warnings.append(f"{rel_str(p)}: 当前引用含过期路径前缀")
+        elif LEGACY_PATH_RE.search(text):
+            history.append(tid)
+        for line in current.splitlines():
+            if line.startswith("必要文件："):
+                result = required_file_status(line.partition("：")[2].strip())
+                if result != "存在":
+                    (errors if result == "缺失" else warnings).append(f"{rel_str(p)}: 必要文件{result}")
+        if a.review and status_of(head) in ACTIVE_STATUSES:
+            refs = set(CARD_REF_RE.findall(current))
+            refs.add(head.get("related",""))
+            review.append((tid, refs, status_of(head)))
+        if STATUS_ALIASES.get(head.get("status", "").lower(), "") in ACTIVE_STATUSES:
+            u = parse_date(head.get("updated", ""))
+            if u and 7 < (today - u).days <= 14 and status_of(head) != "waiting":
+                idle.append((-(today - u).days, tid))
+            if u and (today - u).days > 14:
+                warnings.append(f"{rel_str(p)}: 已超过 {(today - u).days} 天未更新")
+            if head.get("next", "").strip().lower() in VAGUE_NEXT or head.get("next", "").strip() in VAGUE_NEXT:
+                warnings.append(f"{rel_str(p)}: 下一步写得含糊（{head.get('next', '') or '空'}）")
+            active_titles.append((tid, head.get("title", "")))
+        if CARD_ID_RE.match(tid) and (notes := inbox_notes(tid)):
+            for np in notes:
+                if nhits := scan_secrets(np.read_text(encoding="utf-8", errors="replace")):
+                    errors.append(f"{rel_str(np)}: 命中疑似敏感信息（{'、'.join(nhits)}）")
+            warnings.append(f"{rel_str(p)}: 暂存区有 {len(notes)} 条未消化留言")
 
-    if paths := archived_paths():
-        for p in paths:
-            if p.name == "INDEX.md":
-                continue
-            text = p.read_text(encoding="utf-8", errors="replace")
-            if hits := scan_secrets(text):
-                errors.append(f"{rel_str(p)}: 命中疑似敏感信息（{'、'.join(hits)}）")
-            try:
-                head,_,sections=parse_card(text, rel_str(p))
-                if status_of(head) == "done" and head.get("id") == p.stem:
-                    completed.add(p.stem)
-                    reverse.add(head.get("related",""))
-                if head.get("id")!=p.stem or not CARD_ID_RE.fullmatch(p.stem):
-                    errors.append(f"{rel_str(p)}: 归档卡编号与路径不一致")
-                if head.get("status","").lower() not in STATUS_ALIASES or status_of(head) not in ("done","cancelled"):
-                    errors.append(f"{rel_str(p)}: 归档卡状态有误")
-                if not sections.get("摘要","").strip():
-                    errors.append(f"{rel_str(p)}: 归档缺摘要")
-            except ValueError as e:
-                errors.append(str(e))
+    for p, text in card_texts(archived_paths):
+        if hits := scan_secrets(text):
+            errors.append(f"{rel_str(p)}: 命中疑似敏感信息（{'、'.join(hits)}）")
+        try:
+            head,_,sections=parse_card(text, rel_str(p))
+            if status_of(head) == "done" and head.get("id") == p.stem:
+                completed.add(p.stem)
+                reverse.add(head.get("related",""))
+            if head.get("id")!=p.stem or not CARD_ID_RE.fullmatch(p.stem):
+                errors.append(f"{rel_str(p)}: 归档卡编号与路径不一致")
+            if head.get("status","").lower() not in STATUS_ALIASES or status_of(head) not in ("done","cancelled"):
+                errors.append(f"{rel_str(p)}: 归档卡状态有误")
+            if not sections.get("摘要","").strip():
+                errors.append(f"{rel_str(p)}: 归档缺摘要")
+        except ValueError as e:
+            errors.append(str(e))
 
     for i in range(len(active_titles)):
         for j in range(i + 1, len(active_titles)):
@@ -1734,7 +2726,7 @@ def cmd_check(a: argparse.Namespace) -> None:
     if a.kb_root:
         pages=kb_index(a.kb_root)
         for path in sorted((ROOT/"tasks").rglob("*.md")):
-            if path in (ARCHIVE_INDEX, ARCHIVE_DIR / "INDEX.md") or path.name=="INDEX.md" or "inbox" in path.relative_to(ROOT).parts: continue
+            if path in (ARCHIVE_INDEX, CURRENT_FILE, ARCHIVE_DIR / "INDEX.md") or path.name=="INDEX.md" or "inbox" in path.relative_to(ROOT).parts: continue
             h,_,_=parse_card(path.read_text(encoding="utf-8"),rel_str(path))
             key=h.get("kb","none")
             if key and key!="none":
@@ -1748,6 +2740,10 @@ def cmd_check(a: argparse.Namespace) -> None:
         print(f"  [警] {w}")
     if history:
         print(f"  [历史] 仅历史引用旧路径 {len(history)} 张：" + "、".join(history))
+    if idle:
+        shown = "、".join(f"{tid}（{-days} 天）" for days, tid in sorted(idle)[:5])
+        print(f"  [提醒] 疑似超期未动的活跃卡 {len(idle)} 张（超过 7 天）：{shown}{' 等' if len(idle) > 5 else ''}。"
+              "请负责人或本人确认是继续、搁置还是结案，巡检不会自动改卡。")
     for tid, related, state in review:
         if related & completed or tid in reverse:
             print(f"  [复核] {tid} 关联卡已完成，核对本卡剩余目标")
@@ -1836,9 +2832,13 @@ def app_version() -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="tm.py", description="极简任务记忆工具（7 条日常命令 + 只读 check）。", epilog="追加进展用 write ID log 正文。用 python3 tools/tm.py <子命令> -h 查看参数与示例。")
+    p = argparse.ArgumentParser(prog="tm.py", description="极简任务记忆工具（9 条日常命令，另有只读的 start 和 check）。", epilog="追加进展用 write ID log 正文。用 python3 tools/tm.py <子命令> -h 查看参数与示例。")
     p.add_argument("--version",action="version",version=app_version())
     sp = p.add_subparsers(dest="cmd", required=True)
+
+    s = sp.add_parser("start", help="开工先看：全局速览、当前进展和知识库目录（只读）", epilog="示例：python3 tools/tm.py start")
+    s.add_argument("--json", action="store_true", help="给客户端的开对话钩子用，内容相同")
+    s.set_defaults(fn=cmd_start)
 
     s = sp.add_parser("new", help="开新卡（--light 建自然生长轻卡）", epilog="示例：python3 tools/tm.py new --domain net --slug router-dns --title '排查 DNS' --owner 运维示例 --next '验证 DoH'")
     s.add_argument("--id")
@@ -1875,17 +2875,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"同线程前后各读 N 条（默认 2，0 仅看命中，最大 {TRACE_CONTEXT_MAX}）")
     s.set_defaults(fn=cmd_trace)
 
-    s = sp.add_parser("find", aliases=["list"], help="列出待跟进事项或找卡（搜头部/摘要/用户决定/注意事项/日志；支持 --domain / --owner / --tag / --all）", epilog="示例：python3 tools/tm.py find --domain net openclaw")
-    s.add_argument("terms", nargs="*")
+    s = sp.add_parser("find", aliases=["list"], help="按关键词搜任务卡和知识库，不带词则列出待跟进事项（支持 --domain / --owner / --tag / --all）", epilog="示例：python3 tools/tm.py find --domain net openclaw")
+    s.add_argument("terms", nargs="*", help="要找的词，写几个就要几个都出现")
     s.add_argument("--domain")
     s.add_argument("--owner")
     s.add_argument("--tag")
     s.add_argument("--all", action="store_true")
     s.add_argument("--parked", action="store_true",help="只看搁置，按提及次数排序")
     s.add_argument("--opportunity",help="用一条资讯匹配搁置条件，只读且不自动执行")
+    s.add_argument("--raw", action="store_true", help="改为搜对话原文，本人说的排在前面")
     s.set_defaults(fn=cmd_find)
 
-    s = sp.add_parser("write", help="写卡（默认校验负责人；用户决定/注意事项/日志只追加；摘要只替换摘要节）", epilog="示例：python3 tools/tm.py write net-20261210-openclaw 用户决定 --kind 原话 --source demo --as 运维示例 '\"保留\"'")
+    s = sp.add_parser("write", help="写卡（默认校验负责人；用户决定/注意事项/日志只追加；摘要只替换摘要节）", formatter_class=argparse.RawDescriptionHelpFormatter,
+                      epilog="示例：python3 tools/tm.py write net-20261210-openclaw 用户决定 --kind 原话 --source demo --as 运维示例 '\"保留\"'\n"
+                             "本人说先不做、改期或换做法，卡归别人负责也这样直接写，负责人不变：\n"
+                             "  python3 tools/tm.py write net-20261210-openclaw 用户决定 --kind 原话 --source demo --as 协作示例 --expect-version VERSION --status parked --summary '已暂停，等本人通知' '\"先不做了\"'")
     s.add_argument("id")
     s.add_argument("section", help="摘要 / 用户决定 / 注意事项 / 日志（亦接受英文）")
     s.add_argument("text", nargs="*")
@@ -1898,8 +2902,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--tags")
     s.add_argument("--force", action="store_true",help=argparse.SUPPRESS)
     s.add_argument("--expect-version")
-    s.add_argument("--replaces",help="被替代的有效决定编号，须带版本")
-    s.add_argument("--summary", help="原话决定与 --next 一起提交已核对摘要，搁置可免 --next")
+    s.add_argument("--replaces",action="append",help="被替代的有效决定编号，可重复，须带版本")
+    s.add_argument("--summary", help="原话决定与 --next 一起提交已核对摘要，搁置可免 --next。会换掉整段旧摘要，仍有效的内容要写全")
     s.add_argument("--source",help="决定必填，注意事项和日志可选。跨岗核实用 --evidence")
     s.add_argument("--kind", choices=["原话","转述"])
     s.add_argument("--when",help="补充搁置重看条件，多个关键词用空格分隔，需版本")
@@ -1909,7 +2913,25 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--retire",action="append",help="配合有来源的原话，撤销指定注意事项编号，可重复")
     s.set_defaults(fn=cmd_write)
 
-    s = sp.add_parser("note", help="蜂群暂存区：给他人任务卡留独立留言（零冲突），或 --ack 清理", epilog="示例：python3 tools/tm.py note net-20261210-openclaw --as 协作示例 '用户决定保留'")
+    s = sp.add_parser("doc", help="找或建这张卡的长文档，每类只留一份", epilog="示例：python3 tools/tm.py doc net-20261210-openclaw 调研")
+    s.add_argument("id")
+    s.add_argument("kind", nargs="?", help=DOC_CHOICES + "。拿不准就放记录，省略则列出已有文档")
+    s.add_argument("--file", help="登记已有的 .md，或指定新文档的位置（默认 docs/卡号/）")
+    s.add_argument("--as", dest="who")
+    s.set_defaults(fn=cmd_doc)
+
+    s = sp.add_parser("out", help="登记交付的成品：文字文件随库同步，大文件、图片、视频和网址只记位置", epilog="示例：python3 tools/tm.py out net-20261210-openclaw bots/运维/巡检报告.md --note 巡检报告")
+    s.add_argument("id")
+    s.add_argument("path", nargs="?", help="文件、文件夹或网址，省略则列出已登记的")
+    s.add_argument("--note", help="一句话说明这是什么")
+    s.add_argument("--private", action="store_true", help="只留在这台设备，不进 Git")
+    s.add_argument("--remove", action="store_true", help="取消登记，不删文件")
+    s.add_argument("--as", dest="who")
+    s.set_defaults(fn=cmd_out)
+
+    s = sp.add_parser("note", help="给别人负责的卡留建议或疑点（不改卡的状态和决定），或 --ack 清理",
+                      description="给别人负责的卡留建议或疑点。留言不会改变卡的状态、下一步和决定。本人的决定不要留言，用 write ID 用户决定 直接写进卡里。",
+                      epilog="示例：python3 tools/tm.py note net-20261210-openclaw --as 协作示例 '建议升级前先备份'")
     s.add_argument("id")
     s.add_argument("text", nargs="*")
     s.add_argument("--file")
@@ -1934,7 +2956,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--expect-version",required=True)
     s.set_defaults(fn=cmd_close)
 
-    s = sp.add_parser("sync", help="多端同步 origin（pull --rebase --no-autostash → 重建三级索引/镜像 → push → 提示未读留言）")
+    s = sp.add_parser("sync", help="多端同步 origin（提交文档 → 合并另一台设备的改动 → 重建索引 → 推送 → 提示未读留言）")
     s.add_argument("--as", dest="who")
     s.add_argument("--commit", nargs="+")
     s.set_defaults(fn=cmd_sync)
@@ -1951,13 +2973,20 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=nonnegative_int, default=5)
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_stale)
+
+    for name in ("doc", "out", "note", "close"):
+        sp.choices[name].add_argument("--authorized", help="别人负责的卡：本人这次明确要求做的，写上原话或出处")
     return p
 
 
 def normalize_argv(argv: list[str]) -> list[str]:
+    if argv[:1] == ["log"]:  # What most assistants try first.
+        argv = ["write", *argv[1:2], "log", *argv[2:]]
+    elif argv[:1] == ["done"]:
+        argv = ["close", *argv[1:], *([] if any(x in ("-h", "--help") for x in argv) else ["--done"])]
     if not argv or argv[0] not in ("write", "note") or any(x in ("-h", "--help") for x in argv):
         return argv
-    val_opts = {"--title","--when","--authorized","--retire","--evidence","--summary","--expect-version","--replaces","--kind","--source","--as", "--next", "--status", "--kb", "--tags", "--file"} if argv[0] == "write" else {"--as", "--ack", "--file"}
+    val_opts = {"--title","--when","--authorized","--retire","--evidence","--summary","--expect-version","--replaces","--kind","--source","--as", "--next", "--status", "--kb", "--tags", "--file"} if argv[0] == "write" else {"--as", "--ack", "--file", "--authorized"}
     flag_opts = {"--force","--mention"} if argv[0] == "write" else {"--ack-all", "--force"}
     opts, pos, i = [], [], 1
     while i < len(argv):
@@ -1982,14 +3011,23 @@ def normalize_argv(argv: list[str]) -> list[str]:
     return [argv[0], *opts, "--", *pos] if pos else [argv[0], *opts]
 
 
+TEXT_OPTIONS = {"title": "标题", "summary": "摘要", "next": "下一步", "source": "来源", "evidence": "证据", "authorized": "授权来源",
+                "when": "重看条件", "tags": "标签", "idea": "灵感", "todo": "待办", "kb": "知识引用", "owner": "负责人", "note": "说明"}
+
+
 def main() -> None:
     args = build_parser().parse_args(normalize_argv(sys.argv[1:]))
-    if args.fn in (cmd_new,cmd_write,cmd_close,cmd_note,cmd_sync):
+    if args.fn in (cmd_new,cmd_write,cmd_doc,cmd_out,cmd_close,cmd_note,cmd_sync):
         protect_origin()
+        for name, label in TEXT_OPTIONS.items():
+            if isinstance(value := getattr(args, name, None), str):
+                setattr(args, name, public_text(value, label))
     try:
         args.fn(args)
     except BrokenPipeError:
         raise
+    except Busy:
+        die("别处正在推送，还没推完。请稍后再运行一次。", 4)
     except (OSError, ValueError, KeyError) as error:
         die("无法完成，请核对本地文件与格式：" + type(error).__name__,2)
 
@@ -1999,6 +3037,7 @@ if __name__ == "__main__":
         try:
             main()
         finally:
+            push_committed()
             sys.stdout.flush()
     except BrokenPipeError:
         close_broken_stdout()
