@@ -401,6 +401,7 @@ def process(a, path):
                 x["kind"]!="observation" or a.observations for x in matches):
             if a.as_of:
                 print(f"截至 {a.as_of}，在所查范围内未找到可显示的资料。")
+                print("这里只有用 add 存过的定稿，查不到不等于当时没有决定。任务上的决定用 tm.py find 主题 --all 找到卡，再看 brief 卡号 --full。")
             if a.scope:
                 print("该范围未匹配到主题。项目名可能与主题名不同，保留 --scope 和日期条件，改用 read --topics 查看有效主题，再查具体主题。")
             else:

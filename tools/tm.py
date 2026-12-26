@@ -844,7 +844,7 @@ def clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
-def current_lines(cards) -> list[str]:
+def current_lines(cards, cap: int = 10, parked_cap: int = 10) -> list[str]:
     """What is going on right now, short enough to read at the start of every conversation."""
     groups = {"主线": [], "正在做": [], "等回复": [], "搁置": []}
     names = {"active": "正在做", "handoff": "正在做", "waiting": "等回复", "parked": "搁置"}
@@ -860,7 +860,7 @@ def current_lines(cards) -> list[str]:
     for name, rows in groups.items():
         if rows:
             hint = "用 find --parked 看" if name == "搁置" else "看 INDEX.md"
-            lines += [f"## {name}" + ("" if name == "主线" else f"（{len(rows)}）"), *cap_lines(rows, 10, hint), ""]
+            lines += [f"## {name}" + ("" if name == "主线" else f"（{len(rows)}）"), *cap_lines(rows, parked_cap if name == "搁置" else cap, hint), ""]
     return lines
 
 
@@ -1392,6 +1392,11 @@ def show_brief(a):
         print("决定变更尚未核对，旧摘要可能冲突。请用 --full 查证。")
     elif not finished and status_of(head) != "parked" and (asks := changed_decisions(head, sections)):
         print(f"提醒：决定 {'、'.join(f'[{n}]' for n, _ in asks)} 提到停止或改变一部分，还没核对进摘要。{ASK_SCOPE}")
+    if limits := active_decisions(sections.get("注意事项", "")):
+        for n in head.get("retired", "").split(","):
+            limits.pop(n, None)
+        if limits:
+            print("【注意事项】先看这里，动手前逐条核对\n" + "\n".join(limits.values()))
     if docs := doc_lines(head):
         print("文档（需要过程和依据时再读）：\n" + "\n".join(docs))
     if outputs := output_lines(sections):
@@ -1425,14 +1430,8 @@ def show_brief(a):
     if sections.get("用户决定"):
         print("\n【当前决定】\n" + "\n".join(active_decisions(sections["用户决定"]).values()))
         if a.full: print("\n【决定历史】\n"+sections["用户决定"])
-    if sections.get("注意事项"):
-        active = active_decisions(sections["注意事项"])
-        for n in head.get("retired", "").split(","):
-            active.pop(n,None)
-        if active:
-            print("\n【注意事项】\n" + "\n".join(active.values()))
-        if a.full:
-            print("\n【限制历史，含已失效项】\n"+sections["注意事项"])
+    if a.full and sections.get("注意事项"):
+        print("\n【限制历史，含已失效项】\n"+sections["注意事项"])
     if a.full:
         for key, val in sections.items():
             if key not in SECTION_ORDER and key != "结案结果":
@@ -1690,6 +1689,9 @@ def _context_text(row: dict) -> str:
             f"{text[-800:]}")
 
 
+TRACE_LIMIT = 8000  # Characters shown for one card before the remaining anchors are only named.
+
+
 def cmd_trace(a: argparse.Namespace) -> None:
     if a.ref is not None:
         if not raw_ref.valid_id(a.ref):
@@ -1702,6 +1704,8 @@ def cmd_trace(a: argparse.Namespace) -> None:
         refs = raw_ref.extract_refs(raw_ref.card_text(head, sections), index)
     print("历史原文证据，绝非当前执行授权。")
     matches, missing = raw_ref.lookup_refs(ROOT, refs, index=index)
+    room = None if a.ref is not None or a.full else TRACE_LIMIT
+    later = []
     if not refs:
         print("该任务卡未识别到原文锚点。")
     for match, window, before, after in raw_ref.context_windows(index, matches, a.context):
@@ -1715,11 +1719,19 @@ def cmd_trace(a: argparse.Namespace) -> None:
             if not (row.get("ts") or row.get("date")):
                 metadata.append("ts=未知")
             messages.append("\n".join((marker, *metadata, "", row["text"] if row is match else _context_text(row))))
-        print(kb_safety.fence_untrusted("\n\n".join(messages), label="历史原文证据"))
+        block = kb_safety.fence_untrusted("\n\n".join(messages), label="历史原文证据")
+        if room is not None:
+            if later or len(block) > room and room < TRACE_LIMIT:
+                later.append(match["id"])
+                continue
+            room -= len(block)
+        print(block)
         if before or after:
             hint = (f"若未获取到关键信息，可用 --context N 扩大窗口（上限 {TRACE_CONTEXT_MAX}）。"
                     if a.context < TRACE_CONTEXT_MAX else f"已达到单侧 {TRACE_CONTEXT_MAX} 条上限。")
             print(f"提示：前后仍有未展开消息（前 {before} 条 / 后 {after} 条）。" + hint)
+    if later:
+        print(f"另有 {len(later)} 处原文没展开。逐条看用 trace --ref 编号，全部展开加 --full：\n" + "\n".join("- " + ref_id for ref_id in later))
     for ref_id in missing:
         count = len(raw_ref.completions(ref_id, index))
         print(f"{ref_id}：" + (f"编号写得太短，对得上 {count} 条，写全一点再查" if count else "本机 raw/ 未找到（可能未同步原文层）"))
@@ -1766,6 +1778,8 @@ def cmd_find(a: argparse.Namespace) -> None:
     if hint := setup_hint():
         print("提示：" + hint, file=sys.stderr)
     matched = 0
+    hits = []  # (rank, last update, one line, details), printed after sorting
+    ranked = bool(terms) and not (a.parked or a.opportunity)
     candidates = []
     pool = all_active_cards() + (all_archived_cards() if a.all else [])
     checked = []
@@ -1811,9 +1825,12 @@ def cmd_find(a: argparse.Namespace) -> None:
                 badge += f" [{h.get('category','project')} · 提及 {h.get('mentions','1')} · 重看条件 {h.get('when','未指定')}]"
                 if a.opportunity:
                     badge += " [仅线索，先核实来源和试验条件]"
-            print(f"{tid}｜{STATUS_LABELS.get(st, st)}｜{h.get('owner')}{badge}｜{h.get('title')}｜下一步：{visible_step(h, secs)}（{rel_str(p)}）")
+            line = f"{tid}｜{STATUS_LABELS.get(st, st)}｜{h.get('owner')}{badge}｜{h.get('title')}｜下一步：{visible_step(h, secs)}（{rel_str(p)}）"
+            short = f"- {tid}｜{STATUS_LABELS.get(st, st)}｜{clip(h.get('title', ''), 40)}｜{h.get('updated', '')[:10]}"
+            rank = hit_rank(terms, h, secs) if ranked else 0
+            when = parse_ts_key(h.get("updated", ""))
             if terms and (needs_review(h, secs) or h.get("retired") or "⟦替代:" in secs.get("用户决定","") or st=="parked"):
-                print("  含搁置或历史记录，先 brief 核实，勿凭命中执行。")
+                hits.append((rank, when, short, line + "\n  含搁置或历史记录，先 brief 核实，勿凭命中执行。"))
                 matched += 1
                 continue
             if terms:
@@ -1836,8 +1853,10 @@ def cmd_find(a: argparse.Namespace) -> None:
                                 break
                         if snippet:
                             break
-                print(f"  命中[{'/'.join(hit_secs)}]：{snippet}")
+                line += f"\n  命中[{'/'.join(hit_secs)}]：{snippet}"
+            hits.append((rank, when, short, line))
             matched += 1
+    show_hits(hits, ranked and not a.full)
     if matched and not (a.parked or a.opportunity):
         print("任务状态不代表当前授权，执行前核对原话与限制。")
     if not matched:
@@ -1848,6 +1867,40 @@ def cmd_find(a: argparse.Namespace) -> None:
             print(f"仅标题近似候选「{part}」：{tid}｜{title}。用 brief 核实后再判断。")
     if terms and not (a.domain or a.owner or a.tag or a.parked or a.opportunity):
         find_knowledge(terms, [] if matched or candidates else checked, matched)
+    elif terms and not matched and not a.opportunity and knowledge_folder()[0]:
+        print("这次带了筛选，只查了任务卡，没查知识库。去掉筛选再找一次。")
+
+
+FIND_DETAILED, FIND_TITLES = 8, 10
+
+
+def hit_rank(terms: list[str], head: dict, sections: dict) -> int:
+    """0: the card is about it. 1: its next step or a decision still in force says it. 2: only mentioned somewhere."""
+    text = f"{head.get('id', '')} {head.get('title', '')} {head.get('tags', '')}".lower()
+    if all(t in text for t in terms):
+        return 0
+    text += "\n".join([visible_step(head, sections), *active_decisions(sections.get("用户决定", "")).values()]).lower()
+    return 1 if all(t in text for t in terms) else 2
+
+
+def show_hits(hits: list[tuple], ranked: bool) -> None:
+    """The output must not grow with the library, and must say how much it leaves out."""
+    if not ranked:
+        for _, _, _, text in hits:
+            print(text)
+        return
+    hits.sort(key=lambda row: row[1], reverse=True)
+    hits.sort(key=lambda row: row[0])
+    for _, _, _, text in hits[:FIND_DETAILED]:
+        print(text)
+    if len(hits) <= FIND_DETAILED:
+        return
+    print("其余只列标题：")
+    for _, _, short, _ in hits[FIND_DETAILED:FIND_DETAILED + FIND_TITLES]:
+        print(short)
+    left = max(0, len(hits) - FIND_DETAILED - FIND_TITLES)
+    print(f"共命中 {len(hits)} 张卡，标题命中的在前" + (f"，还有 {left} 张没列出" if left else "") +
+          "。加一个词缩小范围，或加 --full 全部展开。")
 
 
 def find_raw(terms: list[str]) -> None:
@@ -1871,18 +1924,21 @@ def find_knowledge(terms: list[str], cards: list[tuple], matched: int) -> None:
     """Cards record progress, pages record the person. A question about either starts with the same command."""
     import kb_read
     root, missing = knowledge_folder()
-    found = list(kb_read.pages(root)) if root else []
+    broken = []
+    found = list(kb_read.pages(root, broken)) if root else []
     hits = kb_read.search(found, terms)
     where = lambda page: f"{page.path.stem}｜{page.meta.get('summary', '')}｜{page.meta.get('updated', '日期不详')}（{shown_path(page.path)}）"
     if hits:
         print(f"知识库命中 {len(hits)} 页，都是长期资料，注意日期：")
-    for page in hits[:8]:
+    # Cards come first by design. When they answer, the pages are only named.
+    limit = 3 if matched else 8
+    for page in hits[:limit]:
         status = page.meta.get("status", "current")
         print("知识库" + ("｜档案" if page.archive else "") + ("" if status == "current" else f"｜状态 {status}") + "｜" + where(page))
-        if line := kb_read.best_line(page, terms):
+        if not matched and (line := kb_read.best_line(page, terms)):
             print("  命中[正文]：" + ("（已替代的旧说法）" if kb_read.REPLACED.search(line) else "") + _clip_hit_line(line, terms))
-    if len(hits) > 8:
-        print(f"另有 {len(hits) - 8} 页，换更具体的词可以缩小范围。")
+    if len(hits) > limit:
+        print(f"另有 {len(hits) - limit} 页，换更具体的词可以缩小范围。")
     near = [f"- 知识库｜{where(page)}｜对上：{'、'.join(words)}" for page, words in
             ([] if hits else kb_read.closest([(page, page.head, page.body) for page in found], terms))]
     near += [f"- 任务卡 {h.get('id')}｜{h.get('title')}｜对上：{'、'.join(words)}" for (_, h, _), words in
@@ -1891,9 +1947,16 @@ def find_knowledge(terms: list[str], cards: list[tuple], matched: int) -> None:
         print("只对上一部分，先核实是不是同一件事：\n" + "\n".join(near))
     if missing:
         print(missing)
+    if broken:
+        print(unread_pages(broken))
     if not matched and not hits:
         print("搜不到不等于没有。换个说法或更短的词再找" + (f"，或看 {shown_path(root / kb_read.catalog_name(root))} 挑相关页" if root else "") + "。"
               + ("要找当时聊天怎么说的，用 find --raw 词。" if any((ROOT / "raw").glob("*/*.jsonl")) else ""))
+
+
+def unread_pages(broken: list[Path]) -> str:
+    names = "、".join(shown_path(path) for path in broken[:3]) + (" 等" if len(broken) > 3 else "")
+    return f"注意：有 {len(broken)} 个知识页读不出来，里面的内容没有查到（{names}）。告诉本人，先修好文件再下结论。"
 
 
 START_LIMIT = 9000  # Clients show only the beginning of a session-start text above 10,000 characters.
@@ -1910,7 +1973,8 @@ def start_text() -> str:
     """Everything an assistant needs before its first reply. Reads only, and never fails half way."""
     import kb_read
     root, missing = knowledge_folder()
-    found = list(kb_read.pages(root)) if root else []
+    broken = []
+    found = list(kb_read.pages(root, broken)) if root else []
     parts = [f"开工速览（{now_str()}，只读）。文中路径都在 {ROOT} 下。"]
     if hint := setup_hint():
         parts[0] += "\n" + hint
@@ -1918,21 +1982,31 @@ def start_text() -> str:
         parts.append("【全局速览】\n" + cut_text(overview, 3000, shown_path(kb_read.overview_page(root))))
     if missing:
         parts.append(missing)
+    if broken:
+        parts.append(unread_pages(broken))
     try:
-        lines = [line.replace("## ", "") for line in current_lines(all_active_cards()) if line]
+        cards = all_active_cards()
+        # List fewer cards per group rather than lose the last group and its total.
+        for caps in ((10, 10), (10, 6), (10, 3), (8, 3), (6, 3), (4, 2), (2, 1)):
+            lines = [line.replace("## ", "") for line in current_lines(cards, *caps) if line]
+            if len("\n".join(lines)) <= 3000:
+                break
         progress = cut_text("\n".join(lines) or "（没有未结的任务卡）", 3000, rel_str(CURRENT_FILE))
     except SystemExit:
         progress = "有任务卡读不出来，先运行 python3 tools/tm.py check。"
     parts.append("【当前进展】只是记录，不代表现在授权执行\n" + progress)
     run = "python3 tools/tm.py" if Path.cwd() == ROOT else f'python3 "{ROOT.as_posix()}/tools/tm.py"'
-    end = (f"【接下来】\n- 涉及用户本人、项目、设备或偏好：打开上面对应的页，或运行 {run} find 关键词，它同时搜任务卡和知识库。"
+    end = (f"【接下来】\n- 项目、进度、设备和以前的决定：先运行 {run} find 关键词 查任务卡，卡里不够再开知识页。本人的口味、经历和偏好：直接打开对应的知识页。"
            "要查几件事就分几次 find。不要自己 grep 全库，结果会被截断，也看不出哪条已经作废。"
            f"\n- 接着做某件事，或想知道一件事办到哪、还差什么：先运行 {run} brief 卡号。"
            "\n- 本轮有新的决定、进展或待办：回复前写回那张卡，写法在 AGENTS.md。"
            "\n- 搜不到不等于没有，换个词再找" + ("，再加 --raw 搜对话原文" if any((ROOT / "raw").glob("*/*.jsonl")) else "") + "。仍然没有，就说没查到。"
            "\n- 旧记录不等于现在同意，动手前要有用户当前的明确授权。")
-    if rows := kb_read.catalog(found):
-        heading = f"【知识库目录】在 {shown_path(root)}/ 下，先挑页再打开"
+    listed = [page for page in found if not kb_read.covered_by_cards(page)]
+    if rows := kb_read.catalog(listed):
+        left_out = len(kb_read.catalog(found)) - len(rows)
+        heading = f"【知识库目录】在 {shown_path(root)}/ 下，先挑页再打开" + (
+            f"。项目和设备另有 {left_out} 页没列，先查任务卡，不够再用 find 找" if left_out else "")
         rest = f"看 {shown_path(root / kb_read.catalog_name(root))}"
         room, shown = START_LIMIT - len("\n\n".join([*parts, heading, end])) - len(rest) - 20, 0
         while shown < len(rows) and room > len(rows[shown]):
@@ -2873,6 +2947,7 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--ref", metavar="ANCHOR_ID")
     s.add_argument("--context", type=trace_context_size, default=2, metavar="N",
                    help=f"同线程前后各读 N 条（默认 2，0 仅看命中，最大 {TRACE_CONTEXT_MAX}）")
+    s.add_argument("--full", action="store_true", help="一张卡的原文再长也全部展开")
     s.set_defaults(fn=cmd_trace)
 
     s = sp.add_parser("find", aliases=["list"], help="按关键词搜任务卡和知识库，不带词则列出待跟进事项（支持 --domain / --owner / --tag / --all）", epilog="示例：python3 tools/tm.py find --domain net openclaw")
@@ -2883,6 +2958,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--all", action="store_true")
     s.add_argument("--parked", action="store_true",help="只看搁置，按提及次数排序")
     s.add_argument("--opportunity",help="用一条资讯匹配搁置条件，只读且不自动执行")
+    s.add_argument("--full", action="store_true", help="命中多少张卡就详细列多少张，不截断")
     s.add_argument("--raw", action="store_true", help="改为搜对话原文，本人说的排在前面")
     s.set_defaults(fn=cmd_find)
 

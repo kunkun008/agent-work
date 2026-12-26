@@ -20,6 +20,7 @@ ARCHIVES = {kb_locale.t("kb_archive", lang) for lang in LANGS}
 # These pages only repeat what the real pages say.
 NAVIGATION = {kb_locale.t(key, lang) + ".md" for lang in LANGS for key in ("kb_home", "kb_catalog", "kb_changelog")}
 NAVIGATION |= {kb_locale.t("kb_index_filename", lang) for lang in LANGS} | {"AGENTS.md"}
+CARD_FOLDERS = {"项目", "设备", "Projects", "Devices"}
 REPLACED = re.compile(r"已替代|已撤回|已撤销|\[superseded|\[withdrawn", re.I)
 
 
@@ -35,7 +36,8 @@ def split_page(text: str) -> tuple[str, str, dict]:
     return "\n".join(line for _, _, line in fields), text[offset:], props(text)
 
 
-def pages(root):
+def pages(root, broken: list | None = None):
+    """Every readable page. Files that cannot be read are added to broken, so nobody mistakes them for no result."""
     for path in kb_sync.visible_pages(root):
         relative = path.relative_to(root)
         if relative.as_posix() in NAVIGATION:
@@ -43,6 +45,8 @@ def pages(root):
         try:
             head, body, meta = split_page(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError):
+            if broken is not None:
+                broken.append(path)
             continue
         if meta.get("type") != "map":
             yield Page(path, relative.as_posix(), path.stem + "\n" + head, body, meta, relative.parts[0] in ARCHIVES)
@@ -99,6 +103,11 @@ def overview(root) -> str:
     except (AttributeError, OSError, UnicodeDecodeError):
         return ""
     return re.sub(r"\A\s*# .*\n+", "", body).strip()
+
+
+def covered_by_cards(page: Page) -> bool:
+    """Projects and devices live in task cards first, so the opening list leaves these pages out."""
+    return page.name.split("/", 1)[0] in CARD_FOLDERS and "/" in page.name
 
 
 def catalog(found: list[Page]) -> list[str]:

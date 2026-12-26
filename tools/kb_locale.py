@@ -36,7 +36,7 @@ _STRINGS = {
         "setup_scope_confirm": "首次安装还须确认接入范围（仅当前目录 / 仅指定项目 / 全局生效）。外部接入按 SETUP.md 单独执行。",
         # AGENTS.md carries the same two lines, so every assistant hears one rule.
         "entry_rule": "- **动手前先查，不凭印象**：涉及用户本人（口味、经历、偏好）、项目或设备的问题，以及发消息、发邮件、改配置、定方案之前，"
-                      "先运行 {start}（全局速览、当前进展和知识库目录都在里面，对话里已经有了就不必重跑），再打开对应的页，或用 {find} 搜。"
+                      "先运行 {start}（全局速览、当前进展和知识库目录都在里面，对话里已经有了就不必重跑）。项目、进度、设备和以前的决定，先用 {find} 查任务卡，卡里不够再开知识页。本人的口味、经历和偏好，直接打开对应的知识页。"
                       "只有与本人和项目都无关的通用百科问答可以不查。\n"
                       "- **搜不到不等于没有**：换个词，或照目录挑页，再给 `find` 加 `--raw` 搜当时的对话原文。仍然没有就直说没查到，不编造，也不拿别的项目的结论顶替。"
                       "命令跑不了就直接读 {pages}。",
@@ -143,7 +143,8 @@ Knowledge maintenance uses additional AI quota. You can change this later and ex
         "entry_rule": "- **Check before acting, never from memory**: for anything about the user (tastes, history, preferences), a project, or a device, "
                       "and before sending a message or email, changing configuration, or settling a plan, first run {start} "
                       "(it holds the overview, current progress, and the knowledge index, so skip it when its output is already in this conversation). "
-                      "Then open the matching page, or search with {find}. "
+                      "For projects, progress, devices and earlier decisions, search the task cards first with {find}, and open a knowledge page only when the cards are not enough. "
+                      "For the user's tastes, history and preferences, open the matching knowledge page directly. "
                       "Only general-knowledge questions unrelated to the user and their projects are exempt.\n"
                       "- **Not found does not mean there is no record**: try another word, pick a page from the index, then add `--raw` to `find` to search the original conversations. "
                       "If there is still nothing, say you did not find it. Do not invent an answer or borrow a conclusion from another project. "

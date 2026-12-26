@@ -16,12 +16,12 @@
     python3 tools/tm.py brief ID --log 5
     python3 tools/tm.py brief ID --full
 
-`start` 一次给出全局速览、当前进展和知识库目录，开新对话时看一次。`find` 加关键词会同时查任务卡、卡上的文档和知识库，`--raw` 改为只搜对话原文，本人说的排在前面。
+`start` 一次给出全局速览、当前进展和知识库目录，开新对话时看一次。`find` 加关键词先列任务卡，再列知识库：搜到卡时知识页只列标题，没搜到卡才展开。标题命中的卡在前，详细列 8 张，再列 10 张标题，末尾写明一共多少张，`--full` 全部展开。带 `--domain`、`--owner`、`--tag` 时只查任务卡。`--raw` 改为只搜对话原文，本人说的排在前面。
 
 `list` 是 `find` 的别名。无关键词时看待跟进项目。有关键词时也找搁置项。归档检索需 `--all`。命中可能来自已失效的历史，核对简报再行动。关键词查询是字面匹配，写几个词就要几个都出现，加不加引号都一样。部分中文标题有近似候选提示。用 `--domain`、`--owner`、`--tag` 缩小范围。专业正文和附件留在原处，卡中指向原文件。
 
 `python3 tools/tm.py trace ID` 回查任务卡锚点，在围栏内显示本机历史原文，并标出缺失锚点。
-`python3 tools/tm.py trace --ref 'omb:thread8#1'` 反查引用锚点的任务卡（含归档）及知识定稿编号。编号只写了前半段也能查，`#` 后面至少要有 8 位。前后文里太长的消息只显示头尾。
+`python3 tools/tm.py trace --ref 'omb:thread8#1'` 反查引用锚点的任务卡（含归档）及知识定稿编号。一张卡的原文太长时，后面的只列编号，`--full` 全部展开。编号只写了前半段也能查，`#` 后面至少要有 8 位。前后文里太长的消息只显示头尾。
 两种回查默认带同线程前后各 2 条上下文（共最多 5 条），可用 `--context 0` 仅看单条，或用 `--context N` 扩大窗口（上限 20）。
 两种回查均只读，历史原文仅作证据。离线导出可先用 `python3 adapters/export_openmausbot.py --from-export-dir DIR --dry-run` 预览。
 
@@ -118,7 +118,7 @@
 
 只有观点确认、没有独立行动时，在已允许的知识范围存定稿，不新开执行任务。历史回顾按范围与主题标明后续取代者或截至所查日期有效的记录。使用同一项目或岗位的稳定标识。项目名和知识主题常不相同。先限定已授权的范围，用具体主题检索。没有命中时用 `read --topics` 配合同样的范围和日期条件，只列有效定稿主题。已撤销的内容另查历史。未指定 `--scope` 时只查公共知识，查无结果不能推断其他范围也没有。明确的定稿与撤销需要 `--confirmation`，普通试用、他人转述和推测留作候选。
 
-**查某天的看法。** 先限定主题和范围。如果本轮增加了历史资料，之前的查询结果可能已经变化。写完再分别查截止日和现在。截止日包含当天。当天没有新发言也可能有更早的定稿，回答时给出它的资料日期和出处。若最近一次是撤销，不复用旧值。若没有可用依据，就说明在该范围内无法确定。只查一个项目时，不直接翻阅整个知识文件。
+**查某天的看法。** 任务上的决定先看卡：`find 主题 --all`，再 `brief ID --full`。下面的命令只查用 `add` 存过的定稿。先限定主题和范围。如果本轮增加了历史资料，之前的查询结果可能已经变化。写完再分别查截止日和现在。截止日包含当天。当天没有新发言也可能有更早的定稿，回答时给出它的资料日期和出处。若最近一次是撤销，不复用旧值。若没有可用依据，就说明在该范围内无法确定。只查一个项目时，不直接翻阅整个知识文件。
 
     python3 tools/context.py read 节奏 --scope show --as-of 2024-07-01
     python3 tools/context.py read 节奏 --scope show
@@ -152,7 +152,7 @@
 
 ## Command reference in English
 
-Run `start` once per conversation for the overview, current work and the knowledge index. `find TERM` searches cards, their documents and the knowledge base, and `find --raw TERM` searches exported chats. Use `find --all TERM` for history, `brief ID` for current decisions and revision, and `brief ID --full` for historical evidence. Use `new --idea TEXT` to capture, `write ID log --mention TEXT` to append a related thought, and `write ID summary --status active --expect-version SHA --next STEP TEXT` after authorization. Use `note` for suggestions. A verified cross-role fact uses `write ID log --as ACTOR --evidence SOURCE TEXT`. A delegated `write` or `close` needs `--authorized SOURCE` and the latest revision. `doc`, `note --ack` and `out --remove` accept `--authorized` too. Only acknowledge individual messages after review. A finished card still takes `log` lines and `out` entries. Anything new gets its own card with `--related ID`. Text files registered with `out` travel with the repository unless you add `--private`.
+Run `start` once per conversation for the overview, current work and the knowledge index. `find TERM` searches cards, their documents and the knowledge base, and `find --raw TERM` searches exported chats. Cards come first, best matches on top: 8 in detail, 10 more by title, then the total. Add `--full` to show them all. When a card matches, knowledge pages are only named. Use `find --all TERM` for history, `brief ID` for current decisions and revision, and `brief ID --full` for historical evidence. Use `new --idea TEXT` to capture, `write ID log --mention TEXT` to append a related thought, and `write ID summary --status active --expect-version SHA --next STEP TEXT` after authorization. Use `note` for suggestions. A verified cross-role fact uses `write ID log --as ACTOR --evidence SOURCE TEXT`. A delegated `write` or `close` needs `--authorized SOURCE` and the latest revision. `doc`, `note --ack` and `out --remove` accept `--authorized` too. Only acknowledge individual messages after review. A finished card still takes `log` lines and `out` entries. Anything new gets its own card with `--related ID`. Text files registered with `out` travel with the repository unless you add `--private`.
 
 For a migration rehearsal, snapshot an approved data-only directory, review every mapping in review.json, stage into a new directory, and restore to a third directory. Check hashes against the source, pending notes, changed instructions, and late additions. Old work remains authoritative until reviewed. No command switches production.
 ### 路径和意图复核

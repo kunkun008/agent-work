@@ -390,7 +390,8 @@ def verify_access() -> bool:
     for path in attached_hooks(cfg):
         try:
             found = own_hooks(json.loads(Path(path).read_bytes().decode("utf-8-sig")))
-            current = [hook.get("command") for hook in found] == [session_hook(Path(path))["command"]]
+            wanted = session_hook(Path(path))
+            current = [{key: hook.get(key) for key in wanted} for hook in found] == [wanted]
             state = "开对话自动送入正常" if current else "自动送入已过期，请重新运行 --attach-hook" if found else "没有自动送入"
             report(current, f"{state}（{path}）")
         except (OSError, ValueError) as exc:

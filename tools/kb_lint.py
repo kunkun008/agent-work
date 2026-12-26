@@ -99,10 +99,16 @@ def audit(root, a=None, *, write=False, create_only=False):
              and not any(x.startswith(".") for x in p.relative_to(root).parts)
              and not p.is_symlink() and p.resolve().is_relative_to(root)]
     pages = sorted(p for p in files if p.suffix == ".md")
-    text = {p: p.read_text(encoding="utf-8") for p in pages}
+    text, unreadable = {}, []
+    for p in pages:
+        try:
+            text[p] = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            unreadable.append(p)
+    pages = list(text)
     meta = {p: props(t) for p, t in text.items()}
     rel = lambda p: p.relative_to(root).as_posix()
-    errors, hints = [], []
+    errors, hints = [f"{rel(p)} 读不出来（不是 UTF-8 或没有权限），先修好" for p in unreadable], []
     generated = generated_archives(root, a.archive, text)
 
     names = {}
